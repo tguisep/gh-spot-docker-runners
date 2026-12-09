@@ -266,8 +266,8 @@ def create_app(application: Application) -> FastAPI:
                 f"{runner.name} is running job {runner.current_job_id or '(unknown)'}. "
                 "Pass force=true to stop it anyway."
             )
-        await app.retire(runner, reason="stopped via the API", force=force)
-        return RunnerResponse.of(to_view(runner, app.clock.now()))
+        retired = await app.retire(runner, reason="stopped via the API", force=force)
+        return RunnerResponse.of(to_view(retired, app.clock.now()))
 
     @api.get("/stats", response_model=StatsResponse, tags=["status"])
     async def stats(
@@ -292,8 +292,12 @@ def create_app(application: Application) -> FastAPI:
 
     @api.post("/reconcile", response_model=TickResponse, tags=["status"])
     async def reconcile(app: Wired) -> TickResponse:
-        """Run one reconciliation tick now instead of waiting for the interval."""
-        return TickResponse.of(await app.reconciler.tick())
+        """Run one reconciliation tick now instead of waiting for the interval.
+
+        Waits for a tick already in progress to finish first: two at once would both launch
+        into the same headroom.
+        """
+        return TickResponse.of(await app.tick())
 
     # Last, so a dashboard route can never shadow an API one. Absent when it was not built,
     # which is the normal state of a source checkout and not a failure.
