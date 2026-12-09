@@ -72,14 +72,20 @@ ConfigOption = Annotated[
 ]
 
 
-def _settings(path: Path | None) -> Settings:
+# sysexits.h's EX_CONFIG. The daemon exits with it when its configuration is wrong, and the
+# systemd unit lists it in RestartPreventExitStatus: restarting cannot fix a typo, while
+# anything else the daemon dies of might be gone ten seconds later.
+EX_CONFIG = 78
+
+
+def _settings(path: Path | None, *, exit_code: int = 2) -> Settings:
     """Load configuration, or exit with a message that says what to do about it."""
     try:
         return load_settings(path)
     except ConfigError as error:
         fail(str(error))
         hint("start from config.example.toml, then run: ghspot config validate")
-        raise typer.Exit(code=2) from error
+        raise typer.Exit(code=exit_code) from error
 
 
 def _run[T](coroutine: Coroutine[Any, Any, T]) -> T:
@@ -144,20 +150,25 @@ def daemon(
 
     Stops on SIGINT or SIGTERM, finishing the tick it is in. Runners mid-job are left alone:
     killing them would fail builds that were about to pass.
+
+    Exits 78 when the configuration or a credential is wrong, so systemd stops retrying.
+    Docker being down is not one of those: the daemon starts anyway and connects once
+    Docker answers.
     """
-    settings = _settings(config)
+    settings = _settings(config, exit_code=EX_CONFIG)
     configure_logging(settings.daemon.log_level, settings.daemon.log_format)
 
     limit = 1 if once else ticks
     # Wiring resolves the credential, so a missing token surfaces here. It has to go through
     # the same handling as everything else, or the commonest misconfiguration there is
-    # answers with a traceback instead of the sentence that says how to fix it.
+    # answers with a traceback instead of the sentence that says how to fix it. Wiring does
+    # not reach the network, so whatever fails here is configuration.
     try:
         application = build(settings)
     except GhSpotError as error:
         fail(str(error))
         hint("ghspot doctor --config <path> checks everything the daemon needs")
-        raise typer.Exit(code=1) from error
+        raise typer.Exit(code=EX_CONFIG) from error
 
     _run(run_forever(application, max_ticks=limit))
 
