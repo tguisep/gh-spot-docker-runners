@@ -1643,3 +1643,15 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — one change to the fleet at a time
+
+`POST /reconcile` called the reconciler directly while the loop could be in its own tick. Both saw the same headroom and both launched: a test with `max_runners = 2` got four containers. A stop from the API could also save a stale copy of a runner over a newer state.
+
+`Application` now serializes everything that changes the fleet: ticks, retirements from the API and the CLI, reloads, and shutdown. They take turns on one lock. `retire` reads the record again once it holds the lock, and skips a runner a tick already retired. `retire_fleet` marks the application as stopping in the same turn, so a tick requested during shutdown does nothing.
+
+### Notes for later
+
+- Several retirements share one turn (`retire_many`, `retire_fleet`), so a fleet still stops concurrently within `TimeoutStopSec`.
+- The lock is per process. `ghspot runner stop` runs in its own process and can still race the daemon. Retirement is idempotent, so the next tick repairs the record.
+- The shutdown log line is now `daemon.retired`, written once the fleet is down, with the count.
