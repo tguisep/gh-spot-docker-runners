@@ -19,6 +19,9 @@ Interactive docs at `/docs`. **There is no authentication** — bind to localhos
 reverse proxy with auth in front of it. From another machine, an SSH tunnel reaches it without
 widening the bind — see [the dashboard](../dashboard/#reaching-it-from-another-machine).
 
+If the port is already taken, the daemon logs `api.failed` and keeps reconciling without the
+API. Free the port, then restart the daemon to get the API back.
+
 ### `GET /queue`
 
 What the last tick saw waiting, and the one thing standing in front of each job. Served from

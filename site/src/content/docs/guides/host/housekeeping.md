@@ -41,6 +41,10 @@ Three rules keep this from eating something that matters:
 
 Set any age to `"never"` to disable that sweep, or `enabled = false` for all of it.
 
+Housekeeping runs in the background, so a long prune does not delay the next tick. Each prune
+call may take up to 15 minutes. A sweep that fails is logged as `housekeeping.error`. A run
+that fails as a whole is logged as `housekeeping.failed` and tried again at the next interval.
+
 ## What housekeeping does not guarantee
 
 Two things it deliberately will not do:

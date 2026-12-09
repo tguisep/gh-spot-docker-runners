@@ -1643,3 +1643,23 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — housekeeping and the API can no longer stop the daemon
+
+Two failures ended the daemon and left its runners behind.
+
+- Housekeeping ran outside the guard that protects a tick. docker-py lets a dropped socket or a call past its 60-second timeout through as a raw `requests` exception, which no `except` caught. A prune on a large host can take longer than 60 seconds.
+- uvicorn answers a port already in use with `sys.exit(3)`. Inside the API task, that `SystemExit` ended `asyncio.run`.
+
+The fixes:
+
+- The Docker adapter catches `OSError` along with docker-py's own errors, and raises `BackendError`. `requests` exceptions subclass `OSError`.
+- Prune runs on its own Docker client with a 15-minute timeout. The calls a tick makes keep the 60-second default.
+- Housekeeping runs as a background task, guarded, one run at a time. A failure logs `housekeeping.failed`.
+- The API task catches `SystemExit` and `OSError`, logs `api.failed`, and the loop goes on.
+- `Daemon.run` retires the fleet in a `finally`, so a crash out of the loop still takes the runners down.
+
+### Notes for later
+
+- Shutdown stops waiting for a housekeeping run in progress. The prune thread cannot be interrupted, so the process can stay up until Docker answers. The fleet is already retired by then.
+- `ghspot daemon --once` no longer waits for housekeeping to finish.
