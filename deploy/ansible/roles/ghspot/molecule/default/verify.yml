@@ -35,7 +35,7 @@
       failed_when: not ghspot_unit.stat.exists
 
     # `systemd-analyze verify` is not used here: it resolves dependencies, and the unit
-    # requires docker.service, which a container with only the Docker client does not have.
+    # wants docker.service, which a container with only the Docker client does not have.
     # It would fail for a reason that says nothing about the unit. Asking systemd what it
     # parsed proves the same thing without depending on the daemon being present.
     - name: Ask systemd what it parsed
@@ -51,6 +51,20 @@
         fail_msg: >-
           the unit systemd parsed does not match what the package installed:
           ExecStart={{ ghspot_service.status.ExecStart }}
+        quiet: true
+
+    # Requires would stop ghspot with Docker and leave it stopped once Docker came back.
+    # Exit 78 is a configuration error, which a restart cannot fix.
+    - name: It survives Docker restarting, and stops retrying on a configuration error
+      ansible.builtin.assert:
+        that:
+          - "'docker.service' in ghspot_service.status.Wants"
+          - "'docker.service' not in ghspot_service.status.Requires"
+          - "'78' in ghspot_service.status.RestartPreventExitStatus"
+        fail_msg: >-
+          Wants={{ ghspot_service.status.Wants }}
+          Requires={{ ghspot_service.status.Requires }}
+          RestartPreventExitStatus={{ ghspot_service.status.RestartPreventExitStatus }}
         quiet: true
 
     - name: The configuration is readable only by root and the service account
