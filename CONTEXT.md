@@ -1643,3 +1643,16 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — observations no longer stop a pool
+
+A stability review found two ways a fact about the fleet aborted a pool's whole tick.
+
+**A finished runner looked idle.** A just-in-time runner that has finished its job shows online and not busy for a few seconds before it de-registers. `_settle` moved it from BUSY to IDLE, the state machine refused, and the error aborted the pool: no launch, no reap, no overrun kill. GitHub's report now applies only where the state machine allows it, and a BUSY runner stays BUSY until it is gone. A record left REGISTERED by a crash after its container started is caught up to STARTING first, and counted as a repair.
+
+**A pool above its ceiling.** `RunnerPool.admit` refuses a runner past `max_runners`, and `_observe` used it to rebuild the pool. After a reload lowered the ceiling, every tick of that pool failed, so idle timeouts never fired and the surplus never drained. Observation now uses `include`, which records what exists. The plan retires idle runners above `max_runners` when nothing is queued, newest first, in every `pm` mode.
+
+### Notes for later
+
+- `admit` still refuses past the ceiling. It guards a decision; `include` records a fact.
+- Surplus is not reaped while jobs are queued, the same rule as `idle_timeout`. No replacement starts while the pool is over its ceiling, so busy runners leave after their job and the pool converges.
