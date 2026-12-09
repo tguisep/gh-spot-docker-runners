@@ -392,7 +392,7 @@ class ReconciliationService:
             if await self._settle(group, runner, container, listed, now):
                 repaired += 1
             if not runner.is_terminal:
-                pool.admit(runner)
+                pool.include(runner)
 
         repaired += await self._delete_stray_registrations(group, spec, forge_runners, records)
         return pool, repaired
@@ -435,6 +435,14 @@ class ReconciliationService:
             await self._retire(group, runner, "container exited")
             return False
 
+        # From here on the container is running. A record still REGISTERED means the daemon
+        # died between starting it and writing that down: catch the record up first, or every
+        # move below is refused and the pool stops reconciling until the runner leaves.
+        caught_up = False
+        if runner.state is RunnerState.REGISTERED:
+            runner.attach_container(status.id, at=now)
+            caught_up = True
+
         if listed is None:
             # Running container, but GitHub no longer lists the runner: a just-in-time runner
             # de-registers itself the moment its job ends, so this is the normal end of life
@@ -442,14 +450,20 @@ class ReconciliationService:
             await self._retire(group, runner, "de-registered by the forge")
             return False
 
+        # What GitHub reports is a fact, so only the moves the state machine allows are taken
+        # from it. A busy runner reported online and idle has just finished its job: a
+        # just-in-time runner shows that for a few seconds before it de-registers. It stays
+        # BUSY until it is gone; moving it back to IDLE is refused, and that refusal used to
+        # abort the whole pool's tick.
         if listed.busy:
-            runner.assign_job(None, at=now)
-        elif listed.is_online:
+            if runner.state in {RunnerState.STARTING, RunnerState.IDLE}:
+                runner.assign_job(None, at=now)
+        elif listed.is_online and runner.state is RunnerState.STARTING:
             runner.mark_online(at=now)
 
         await self._runners.save(runner)
         await self._flush(runner)
-        return False
+        return caught_up
 
     async def _delete_stray_registrations(
         self,
