@@ -1712,3 +1712,7 @@ The fixes:
 
 - Only `ghspot daemon` exits 78. Every other command still exits 2 on a configuration error.
 - `StartLimitBurst` stays, for crashes that are neither configuration nor Docker.
+
+## 2026-12-09 — a container removed mid-listing no longer fails the tick
+
+docker-py's `containers.list` lists, then inspects each container. With `ignore_removed` at its default of `False`, a container removed between the two calls raised `NotFound`, the backend raised `BackendError`, and the tick did nothing ("container backend unreachable"). Removals are routine here: retirements, API stops, housekeeping. `list_owned` now passes `ignore_removed=True`. The test drives docker-py's real `ContainerCollection` over a fake low-level API.
