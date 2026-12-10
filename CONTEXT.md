@@ -1644,6 +1644,96 @@ version and finding the ceiling doesn't work.
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
 
+## 2026-12-09 — pools on one repository stop deleting each other's runners
+
+The stray sweep compared a target's runner list with one pool's records. Several pools can watch one repository, and its runner list holds all of their runners. Pool B saw pool A's runners as strays and deleted each registration while the runner booted, the one moment it is always offline. A's container then failed to connect and was replaced, and on a loaded host the replacement met the same end.
+
+The sweep now runs once per tick, after every pool is observed. It skips any registration known to a record this tick observed, or to an active record in the store, across all pools.
+
+### Notes for later
+
+- The runner list is now read once per credential and target per tick, not once per pool.
+- Records this tick retired still count as known. Otherwise the sweep deletes their registration a second time and reports it as a repair.
+
+## 2026-12-09 — observations no longer stop a pool
+
+A stability review found two ways a fact about the fleet aborted a pool's whole tick.
+
+**A finished runner looked idle.** A just-in-time runner that has finished its job shows online and not busy for a few seconds before it de-registers. `_settle` moved it from BUSY to IDLE, the state machine refused, and the error aborted the pool: no launch, no reap, no overrun kill. GitHub's report now applies only where the state machine allows it, and a BUSY runner stays BUSY until it is gone. A record left REGISTERED by a crash after its container started is caught up to STARTING first, and counted as a repair.
+
+**A pool above its ceiling.** `RunnerPool.admit` refuses a runner past `max_runners`, and `_observe` used it to rebuild the pool. After a reload lowered the ceiling, every tick of that pool failed, so idle timeouts never fired and the surplus never drained. Observation now uses `include`, which records what exists. The plan retires idle runners above `max_runners` when nothing is queued, newest first, in every `pm` mode.
+
+### Notes for later
+
+- `admit` still refuses past the ceiling. It guards a decision; `include` records a fact.
+- Surplus is not reaped while jobs are queued, the same rule as `idle_timeout`. No replacement starts while the pool is over its ceiling, so busy runners leave after their job and the pool converges.
+
+## 2026-12-09 — one change to the fleet at a time
+
+`POST /reconcile` called the reconciler directly while the loop could be in its own tick. Both saw the same headroom and both launched: a test with `max_runners = 2` got four containers. A stop from the API could also save a stale copy of a runner over a newer state.
+
+`Application` now serializes everything that changes the fleet: ticks, retirements from the API and the CLI, reloads, and shutdown. They take turns on one lock. `retire` reads the record again once it holds the lock, and skips a runner a tick already retired. `retire_fleet` marks the application as stopping in the same turn, so a tick requested during shutdown does nothing.
+
+### Notes for later
+
+- Several retirements share one turn (`retire_many`, `retire_fleet`), so a fleet still stops concurrently within `TimeoutStopSec`.
+- The lock is per process. `ghspot runner stop` runs in its own process and can still race the daemon. Retirement is idempotent, so the next tick repairs the record.
+- The shutdown log line is now `daemon.retired`, written once the fleet is down, with the count.
+
+## 2026-12-09 — housekeeping and the API can no longer stop the daemon
+
+Two failures ended the daemon and left its runners behind.
+
+- Housekeeping ran outside the guard that protects a tick. docker-py lets a dropped socket or a call past its 60-second timeout through as a raw `requests` exception, which no `except` caught. A prune on a large host can take longer than 60 seconds.
+- uvicorn answers a port already in use with `sys.exit(3)`. Inside the API task, that `SystemExit` ended `asyncio.run`.
+
+The fixes:
+
+- The Docker adapter catches `OSError` along with docker-py's own errors, and raises `BackendError`. `requests` exceptions subclass `OSError`.
+- Prune runs on its own Docker client with a 15-minute timeout. The calls a tick makes keep the 60-second default.
+- Housekeeping runs as a background task, guarded, one run at a time. A failure logs `housekeeping.failed`.
+- The API task catches `SystemExit` and `OSError`, logs `api.failed`, and the loop goes on.
+- `Daemon.run` retires the fleet in a `finally`, so a crash out of the loop still takes the runners down.
+
+### Notes for later
+
+- Shutdown stops waiting for a housekeeping run in progress. The prune thread cannot be interrupted, so the process can stay up until Docker answers. The fleet is already retired by then.
+- `ghspot daemon --once` no longer waits for housekeeping to finish.
+
+## 2026-12-09 — the daemon starts without Docker
+
+`DockerRunnerBackend` connected at construction, and docker-py asks the Engine for its API version when a client is made. Docker not ready at boot meant exit 1. With `RestartSec=10s` and `StartLimitBurst=5` per 300 seconds, about 50 seconds without Docker left the unit failed until someone restarted it. `Requires=docker.service` added a second trap: `systemctl stop docker` stopped ghspot, and starting Docker again did not start it.
+
+- The backend connects on first use, and again on each call until Docker answers. A tick while Docker is down fails with `BackendError` and the next one tries again. `host_load` and `usage` still never raise.
+- `ghspot daemon` exits 78 (`EX_CONFIG`) when the configuration does not load or wiring fails. Wiring makes no network call, so anything it raises is configuration. Other failures keep exit 1.
+- The unit sets `RestartPreventExitStatus=78` and uses `Wants=docker.service` instead of `Requires=`. The `.deb` ships `deploy/ghspot.service` and the Ansible role installs the `.deb`, so all three install paths get the change. `packaging/deb/verify.sh` asserts it on the built package. Molecule cannot: it installs the last release.
+
+### Notes for later
+
+- Only `ghspot daemon` exits 78. Every other command still exits 2 on a configuration error.
+- `StartLimitBurst` stays, for crashes that are neither configuration nor Docker.
+
+## 2026-12-09 — a container removed mid-listing no longer fails the tick
+
+docker-py's `containers.list` lists, then inspects each container. With `ignore_removed` at its default of `False`, a container removed between the two calls raised `NotFound`, the backend raised `BackendError`, and the tick did nothing ("container backend unreachable"). Removals are routine here: retirements, API stops, housekeeping. `list_owned` now passes `ignore_removed=True`. The test drives docker-py's real `ContainerCollection` over a fake low-level API.
+
+## 2026-12-09 — launches that fail say so, and stuck runners are replaced
+
+Two ways a pool could stop serving jobs without a word:
+
+- `_launch` discarded every exception from provisioning. Provisioning saves the record as PENDING before it asks GitHub for a JIT config, and left it PENDING when GitHub refused. PENDING holds a slot for `REGISTRATION_GRACE` (5 minutes), so a pool with a wrong runner group filled its own headroom and the host's with runners that did not exist, and the report said `launched=0` with no error.
+- STARTING had no timeout and counted as available. A runner that never connected covered a queued job forever.
+
+The fixes:
+
+- Provisioning fails the record when registration raises, through the same `_abandon` path a failed container already used. `_launch` returns one error line per distinct failure, with a count, into the tick's `errors`.
+- `plan_scaling` puts STARTING runners older than `BOOT_TIMEOUT` (5 minutes, in `domain/policy/scaling.py`) in `ScalePlan.stalled`. They stop counting as capacity or against `max_runners`. The reconciler fails each one (`RunnerFailed`, so stats count it), then retires it with `force=True`, which keeps its last log lines. The tick reports it as an error and counts it in `terminated`.
+
+### Notes for later
+
+- `BOOT_TIMEOUT` is a constant, not a setting. Boot is seconds; a setting can come if a slow image ever needs it.
+- A pool GitHub keeps refusing retries every tick, up to `max_launch_per_tick` registrations each time. There is no backoff.
+
 ## 2026-12-09 — the ETag cache and the runners table stop growing
 
 Two things grew for as long as the daemon or the install lived:

@@ -11,13 +11,18 @@ Set `api_bind` under `[daemon]` and the API is served in-process with the loop:
 curl -s localhost:8770/health | jq
 curl -s localhost:8770/pools | jq
 curl -s localhost:8770/queue | jq                 # what is waiting, and why
-curl -s -X POST localhost:8770/reconcile | jq   # tick now, don't wait
+curl -s -X POST localhost:8770/reconcile | jq   # tick now, after any tick in progress
 curl -s 'localhost:8770/runners?usage=true' | jq   # with CPU and memory
 ```
+
+`POST /reconcile` and `DELETE /runners/{reference}` wait for a tick in progress to finish. The loop and the API never change the fleet at the same time.
 
 Interactive docs at `/docs`. **There is no authentication** — bind to localhost, or put a
 reverse proxy with auth in front of it. From another machine, an SSH tunnel reaches it without
 widening the bind — see [the dashboard](../dashboard/#reaching-it-from-another-machine).
+
+If the port is already taken, the daemon logs `api.failed` and keeps reconciling without the
+API. Free the port, then restart the daemon to get the API back.
 
 ### `GET /queue`
 

@@ -34,11 +34,8 @@ DISKSTATS = """
 
 
 def backend() -> DockerRunnerBackend:
-    """The adapter without its Engine connection: none of this touches Docker."""
-    instance = DockerRunnerBackend.__new__(DockerRunnerBackend)
-    instance._client = None
-    instance._io_sample = None
-    return instance
+    """The adapter, which connects to the Engine on first use: none of this touches Docker."""
+    return DockerRunnerBackend()
 
 
 # ---------------------------------------------------------------- finding the device
