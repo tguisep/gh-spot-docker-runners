@@ -38,5 +38,10 @@ cause. The two that catch people out:
 `ForgeRateLimitedError` means the hourly budget is spent. Conditional requests make idle
 polling nearly free, so this usually means many repositories with constant activity.
 
+The daemon warns first. `github.budget_low` appears once per hourly window when less than 10%
+of the budget is left. Once it is spent, `github.rate_limited` says until when. Until then the
+daemon sends nothing to GitHub on that credential: requests fail at once with `not sent`, and
+its pools wait. The daemon carries on by itself at the reset.
+
 - Raise `poll_interval`, or reduce pools.
 - Move from a personal access token to a GitHub App — its own budget instead of yours.
