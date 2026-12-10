@@ -1776,3 +1776,9 @@ Housekeeping's container prune had only an `until` filter. An exited runner cont
 The store opens one connection per operation, and used `with connection` to scope it. That commits or rolls back, but it does not close the connection: each one stayed open, with its file descriptors and WAL handle, until the garbage collector found it. Under the test suite that showed up as hidden `ResourceWarning: unclosed database`. `SqliteStore.session()` now closes the connection too (`contextlib.closing` around the transaction), and `prepare()` and every repository call go through it.
 
 The pytest configuration now turns `ResourceWarning`, and the unraisable-exception warning that carries one out of a finalizer, into errors. The suite had no other leaks, so this costs nothing today and stops the next one from going unnoticed.
+
+## 2026-12-10 — a rejected App installation token is dropped
+
+`GitHubAppTokenProvider` cached the installation token until five minutes before its expiry. A token can die before that: it is revoked, or the installation is suspended and reinstated. After a 401 the provider kept handing out the same dead token for up to an hour, and every request on that credential failed.
+
+`TokenProvider` gained `forget(token)`. On a 401 that is not a rate limit, the client passes it the token the rejected request carried. The App provider drops its cached token only if it is that one: a 401 from a request sent before the last refresh must not throw away the fresh token. The next request mints a new one. The static provider ignores it, since a personal access token has no replacement to fetch. The failing request is not retried: it fails as before, and the next one uses the new token.

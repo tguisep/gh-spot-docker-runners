@@ -53,6 +53,10 @@ class TokenProvider(Protocol):
         """A short, credential-free description for logs and ``ghspot doctor``."""
         ...
 
+    def forget(self, token: str) -> None:
+        """GitHub rejected ``token``: stop handing it out, if it can be replaced."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class StaticTokenProvider:
@@ -69,6 +73,11 @@ class StaticTokenProvider:
 
     def describe(self) -> str:
         return "personal access token"
+
+    def forget(self, token: str) -> None:
+        # A personal access token has no replacement to fetch. The 401 already says it is
+        # wrong, and only the operator can fix that.
+        return
 
     def __repr__(self) -> str:
         return "StaticTokenProvider(value=***)"
@@ -126,6 +135,17 @@ class GitHubAppTokenProvider:
     def describe(self) -> str:
         where = self._installation_id or "auto-discovered"
         return f"GitHub App {self._app_id} (installation {where})"
+
+    def forget(self, token: str) -> None:
+        """Drop the cached installation token, so the next request mints a new one.
+
+        A token can die before its expiry: the installation was suspended, or the token was
+        revoked. Without this the provider would keep handing out a dead token for up to an
+        hour. Only the token that was rejected is dropped: a 401 from a request sent before
+        the last refresh must not throw away the fresh token.
+        """
+        if self._current is not None and self._current.token == token:
+            self._current = None
 
     async def aclose(self) -> None:
         if self._owns_client:
