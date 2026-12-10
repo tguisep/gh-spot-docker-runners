@@ -1643,3 +1643,9 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-10 — SQLite connections are closed after each operation
+
+The store opens one connection per operation, and used `with connection` to scope it. That commits or rolls back, but it does not close the connection: each one stayed open, with its file descriptors and WAL handle, until the garbage collector found it. Under the test suite that showed up as hidden `ResourceWarning: unclosed database`. `SqliteStore.session()` now closes the connection too (`contextlib.closing` around the transaction), and `prepare()` and every repository call go through it.
+
+The pytest configuration now turns `ResourceWarning`, and the unraisable-exception warning that carries one out of a finalizer, into errors. The suite had no other leaks, so this costs nothing today and stops the next one from going unnoticed.
