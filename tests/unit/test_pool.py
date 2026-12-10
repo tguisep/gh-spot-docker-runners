@@ -66,6 +66,16 @@ def test_the_ceiling_is_enforced_on_admission() -> None:
         pool.admit(make_runner("c", state=RunnerState.PENDING))
 
 
+def test_including_an_observed_runner_ignores_the_ceiling() -> None:
+    """Admission guards a decision; inclusion records what exists. A pool rebuilt from
+    reality can hold more than its ceiling, and must, or nothing can retire the surplus."""
+    pool = make_pool(make_runner("a", state=RunnerState.IDLE), max_runners=1)
+
+    pool.include(make_runner("b", state=RunnerState.IDLE))
+
+    assert pool.active_count == 2
+
+
 def test_retired_runners_do_not_hold_a_slot() -> None:
     pool = make_pool(make_runner("a", state=RunnerState.RETIRED), max_runners=1)
     pool.admit(make_runner("b", state=RunnerState.IDLE))
