@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from ghspot.application.commands.housekeeping import ReclaimHostSpace, parse_size
 from ghspot.application.commands.provision import ProvisionRunner
 from ghspot.application.commands.retire import RetireRunner
-from ghspot.application.reconciliation import CredentialGroup, ReconciliationService
+from ghspot.application.reconciliation import (
+    POOL_DEADLINE,
+    CredentialGroup,
+    ReconciliationService,
+)
 from ghspot.domain.model.runner import Runner
 from ghspot.domain.model.target import GitHubTarget
 from ghspot.domain.ports.backend import PruneRequest
@@ -175,6 +179,7 @@ def build(settings: Settings, *, backend: DockerRunnerBackend | None = None) -> 
         capacity=settings.capacity,
         host=settings.daemon.host,
         queue=queue,
+        pool_deadline=POOL_DEADLINE + settings.daemon.stop_timeout,
     )
 
     keep = settings.housekeeping

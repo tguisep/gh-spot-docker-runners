@@ -12,6 +12,7 @@ from datetime import timedelta
 
 import pytest
 
+from ghspot.application import bookkeeping
 from ghspot.application.commands.provision import (
     JIT_CONFIG_ENV,
     ProvisionRunner,
@@ -19,6 +20,7 @@ from ghspot.application.commands.provision import (
 )
 from ghspot.application.commands.retire import RetireRunner
 from ghspot.application.reconciliation import (
+    POOL_DEADLINE,
     CredentialGroup,
     PoolConfiguration,
     ReconciliationService,
@@ -65,7 +67,12 @@ class Harness:
         return {str(r.id): r.state for r in self.repository.saved.values()}
 
 
-def build(*specs: PoolSpec, capacity: CapacityLimits | None = None, host: str = "box-a") -> Harness:
+def build(
+    *specs: PoolSpec,
+    capacity: CapacityLimits | None = None,
+    host: str = "box-a",
+    pool_deadline: timedelta = POOL_DEADLINE,
+) -> Harness:
     spec = specs[0] if specs else make_spec()
     clock = FakeClock(T0)
     forge = FakeForge()
@@ -88,6 +95,7 @@ def build(*specs: PoolSpec, capacity: CapacityLimits | None = None, host: str = 
         capacity=capacity,
         host=host,
         queue=queue,
+        pool_deadline=pool_deadline,
     )
     return Harness(
         service,
@@ -387,6 +395,81 @@ async def test_a_hung_job_is_killed(harness: Harness) -> None:
 
     assert report.terminated == 1
     assert runner.container_id in harness_.backend.killed
+
+
+async def test_idle_runners_are_reaped_together_not_one_after_another() -> None:
+    """Each graceful stop may wait `stop_timeout`. In sequence, a big reap holds the tick."""
+    spec = make_spec(min_idle=0, idle_timeout=timedelta(minutes=10))
+    harness_ = build(spec)
+    for _ in range(3):
+        runner = await harness_.provision(spec, TEMPLATE)
+        assert runner.github_runner_id is not None
+        harness_.forge.bring_online(runner.github_runner_id)
+    await harness_.service.tick()
+
+    stop = harness_.backend.stop
+    stopping = 0
+    all_stopping = asyncio.Event()
+
+    async def slow_stop(container_id: str, timeout_seconds: int = 30) -> None:
+        nonlocal stopping
+        stopping += 1
+        if stopping == 3:
+            all_stopping.set()
+        await asyncio.wait_for(all_stopping.wait(), 1)  # in sequence, the first one waits alone
+        await stop(container_id, timeout_seconds)
+
+    harness_.backend.stop = slow_stop  # type: ignore[method-assign]
+    harness_.clock.advance(minutes=30)
+    report = await harness_.service.tick()
+
+    assert report.retired == 3
+    assert report.errors == []
+
+
+async def test_a_pool_past_its_deadline_is_given_up_and_the_next_one_still_reconciled() -> None:
+    stuck = make_spec(name="stuck", min_idle=0, idle_timeout=timedelta(minutes=10))
+    healthy = make_spec(name="healthy", min_idle=1)
+    harness_ = build(stuck, pool_deadline=timedelta(milliseconds=50))
+    runner = await harness_.provision(stuck, TEMPLATE)
+    assert runner.github_runner_id is not None
+    harness_.forge.bring_online(runner.github_runner_id)
+    await harness_.service.tick()  # idle from now
+    harness_.service.replace_pools(
+        [PoolConfiguration(spec=spec, template=TEMPLATE) for spec in (stuck, healthy)]
+    )
+
+    async def hung_stop(container_id: str, timeout_seconds: int = 30) -> None:
+        await asyncio.Event().wait()
+
+    harness_.backend.stop = hung_stop  # type: ignore[method-assign]
+    harness_.clock.advance(minutes=30)
+    report = await harness_.service.tick()
+
+    assert any(error.startswith("[stuck] gave up after") for error in report.errors)
+    assert report.launched == 1
+    assert [spec.labels[bookkeeping.POOL] for spec in harness_.backend.created] == [
+        "stuck",
+        "healthy",
+    ]
+
+
+async def test_a_launch_past_its_deadline_is_given_up_and_the_next_pool_still_launches() -> None:
+    stuck = make_spec(name="stuck", min_idle=1)
+    healthy = make_spec(name="healthy", min_idle=1)
+    harness_ = build(stuck, healthy, pool_deadline=timedelta(milliseconds=50))
+    create = harness_.backend.create
+
+    async def create_unless_stuck(spec: ContainerSpec) -> str:
+        if spec.labels[bookkeeping.POOL] == "stuck":
+            await asyncio.Event().wait()
+        return await create(spec)
+
+    harness_.backend.create = create_unless_stuck  # type: ignore[method-assign]
+    report = await harness_.service.tick()
+
+    assert any(error.startswith("[stuck] gave up after") for error in report.errors)
+    assert report.launched == 1
 
 
 # ---------------------------------------------------------------- resilience
