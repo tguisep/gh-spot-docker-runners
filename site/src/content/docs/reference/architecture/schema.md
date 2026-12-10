@@ -19,7 +19,8 @@ sqlite3 /var/lib/ghspot/state.db .schema
 
 ## `runners`
 
-One row per runner the daemon has minted, terminal ones included until they are pruned.
+One row per runner the daemon has minted, terminal ones included. Housekeeping keeps the 500
+most recent retired or failed runners and forgets the rest, with their kept logs.
 
 | Column | Type | |
 |---|---|---|

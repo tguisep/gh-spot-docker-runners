@@ -14,6 +14,7 @@ reconciler catch one type and keep going.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -68,6 +69,12 @@ _LOW_BUDGET_SHARE = 0.1
 #: nor how long to wait. GitHub's own advice for secondary limits is at least a minute.
 _DEFAULT_PAUSE = timedelta(minutes=1)
 
+#: Responses kept for conditional requests. Each workflow run the daemon reads adds a key,
+#: so an unbounded cache grows with the repository's history. A tick reads a few dozen paths
+#: per repository; this holds every one of them many times over, and evicts the runs that
+#: finished long ago.
+_CACHE_ENTRIES = 1000
+
 
 @dataclass(slots=True)
 class _CachedResponse:
@@ -109,7 +116,7 @@ class GitHubClient:
         self._base_url = base_url.rstrip("/")
         self._max_attempts = max(1, max_attempts)
         self._backoff_seconds = max(0.0, backoff_seconds)
-        self._cache: dict[str, _CachedResponse] = {}
+        self._cache: OrderedDict[str, _CachedResponse] = OrderedDict()
         # Set once the pull request listing is refused, so a token without
         # `Pull requests: read` costs one 403 rather than one per tick forever.
         self._drafts_unavailable = False
@@ -490,6 +497,7 @@ class GitHubClient:
         headers: dict[str, str] = {"Authorization": f"Bearer {await self._auth.token()}"}
         cached = self._cache.get(cache_key) if method == "GET" else None
         if cached is not None:
+            self._cache.move_to_end(cache_key)
             headers["If-None-Match"] = cached.etag
 
         last_error: Exception | None = None
@@ -519,10 +527,17 @@ class GitHubClient:
             payload = _decode(response)
             etag = response.headers.get("ETag")
             if method == "GET" and etag:
-                self._cache[cache_key] = _CachedResponse(etag=etag, payload=payload)
+                self._remember(cache_key, _CachedResponse(etag=etag, payload=payload))
             return payload
 
         raise last_error or ForgeError(f"{method} {path} failed")
+
+    def _remember(self, cache_key: str, response: _CachedResponse) -> None:
+        """Keep a response for the next conditional request, evicting the least recent."""
+        self._cache[cache_key] = response
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > _CACHE_ENTRIES:
+            self._cache.popitem(last=False)
 
     async def _backoff(self, attempt: int) -> None:
         """Wait before the next attempt, but never after the last one."""

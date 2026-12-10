@@ -18,12 +18,13 @@ The daemon runs as `ghspot`, not the root you ran the wizard with.
 
 ```bash
 sudo chown root:ghspot /etc/ghspot/token && sudo chmod 640 /etc/ghspot/token
-sudo systemctl reset-failed ghspot && sudo systemctl start ghspot
+sudo systemctl start ghspot
 ```
 
-`reset-failed` is needed after five rapid failures hit `StartLimitBurst`. Current versions do
-this at setup time, and `ghspot doctor` checks it — because `sudo ghspot doctor` otherwise
-passes every file test as root while the service cannot start at all.
+A credential the daemon cannot read is a configuration error. The daemon exits with code 78,
+and the unit stops at the first failure instead of retrying. Current versions set these
+permissions at setup time, and `ghspot doctor` checks them, because `sudo ghspot doctor`
+otherwise passes every file test as root while the service cannot start at all.
 
 ## Other credential or permission errors
 
