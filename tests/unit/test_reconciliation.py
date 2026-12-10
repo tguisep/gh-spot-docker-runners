@@ -560,6 +560,51 @@ async def test_one_failed_launch_does_not_abandon_the_rest(harness: Harness) -> 
     assert report.launched == 2, "the surviving launches should still have happened"
 
 
+async def test_a_refused_registration_is_reported_and_holds_no_slot() -> None:
+    """A wrong runner group or a missing permission used to fail silently and leave PENDING
+    records holding the pool's slots for five minutes, so the pool looked idle and full."""
+    harness = build(make_spec(max_runners=2, max_launch_per_tick=2))
+    harness.forge.queued[REPO] = [make_job(1), make_job(2)]
+    harness.forge.fail_on.add("create_jit_registration")
+
+    report = await harness.service.tick()
+
+    assert report.launched == 0
+    assert report.errors == [
+        "[default] launch failed (2x): fake forge failure in create_jit_registration"
+    ]
+    assert set(harness.runner_states().values()) == {RunnerState.FAILED}
+
+    harness.forge.fail_on.clear()
+    harness.clock.advance(seconds=15)
+    report = await harness.service.tick()
+
+    assert report.launched == 2, "the failed records must not hold the pool's slots"
+
+
+async def test_a_runner_that_never_comes_online_is_failed_and_replaced(harness: Harness) -> None:
+    """Its container is killed, its last log lines are kept, and the job it seemed to cover
+    gets a runner that works."""
+    harness.forge.queued[REPO] = [make_job(1)]
+    await harness.service.tick()
+    (stuck,) = harness.repository.saved.values()
+    assert harness.runner_states() == {str(stuck.id): RunnerState.STARTING}
+    assert stuck.container_id is not None
+    harness.backend.logs_by_container[stuck.container_id] = "Http response code: Unauthorized"
+
+    harness.clock.advance(minutes=6)
+    report = await harness.service.tick()
+
+    assert stuck.state is RunnerState.RETIRED
+    assert stuck.failure_reason == "not online after 300s of booting"
+    assert stuck.container_id in harness.backend.killed
+    assert "Unauthorized" in (await harness.runner_logs.fetch(stuck.id) or "")
+    assert any("not online after 300s" in error for error in report.errors)
+    assert report.launched == 1
+    kinds = [type(event).__name__ for event in harness.events.events]
+    assert "RunnerFailed" in kinds
+
+
 # ---------------------------------------------------------------- host capacity
 
 
