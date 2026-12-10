@@ -1643,3 +1643,14 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — pools on one repository stop deleting each other's runners
+
+The stray sweep compared a target's runner list with one pool's records. Several pools can watch one repository, and its runner list holds all of their runners. Pool B saw pool A's runners as strays and deleted each registration while the runner booted, the one moment it is always offline. A's container then failed to connect and was replaced, and on a loaded host the replacement met the same end.
+
+The sweep now runs once per tick, after every pool is observed. It skips any registration known to a record this tick observed, or to an active record in the store, across all pools.
+
+### Notes for later
+
+- The runner list is now read once per credential and target per tick, not once per pool.
+- Records this tick retired still count as known. Otherwise the sweep deletes their registration a second time and reports it as a repair.
