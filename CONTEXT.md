@@ -1643,3 +1643,7 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — a container removed mid-listing no longer fails the tick
+
+docker-py's `containers.list` lists, then inspects each container. With `ignore_removed` at its default of `False`, a container removed between the two calls raised `NotFound`, the backend raised `BackendError`, and the tick did nothing ("container backend unreachable"). Removals are routine here: retirements, API stops, housekeeping. `list_owned` now passes `ignore_removed=True`. The test drives docker-py's real `ContainerCollection` over a fake low-level API.
