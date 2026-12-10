@@ -45,6 +45,11 @@ Housekeeping runs in the background, so a long prune does not delay the next tic
 call may take up to 15 minutes. A sweep that fails is logged as `housekeeping.error`. A run
 that fails as a whole is logged as `housekeeping.failed` and tried again at the next interval.
 
+Each run also forgets old runner records in the daemon's own database. It keeps the 500 most
+recent retired or failed runners, and their kept logs, for `ghspot runner list --all` and the
+dashboard. `housekeeping.done` reports how many it removed as `records`. This part runs even
+when every Docker sweep is set to `"never"`. Only `enabled = false` turns it off.
+
 ## What housekeeping does not guarantee
 
 Two things it deliberately will not do:

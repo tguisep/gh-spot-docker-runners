@@ -192,11 +192,15 @@ class SqliteRunnerRepository(SqliteStore):
         result: list[Runner] = await self._run(work)
         return result
 
-    async def list_for_pool(self, pool: str) -> Sequence[Runner]:
+    async def list_for_pool(self, pool: str, *, include_terminal: bool = False) -> Sequence[Runner]:
+        terminal = (RunnerState.RETIRED.value, RunnerState.FAILED.value)
+        query = "SELECT * FROM runners WHERE pool = ?"
+        if not include_terminal:
+            query += " AND state NOT IN (?, ?)"
+
         def work(connection: sqlite3.Connection) -> list[Runner]:
-            rows = connection.execute(
-                "SELECT * FROM runners WHERE pool = ? ORDER BY created_at", (pool,)
-            ).fetchall()
+            arguments = (pool,) if include_terminal else (pool, *terminal)
+            rows = connection.execute(f"{query} ORDER BY created_at", arguments).fetchall()
             return [_from_row(row) for row in rows]
 
         result: list[Runner] = await self._run(work)

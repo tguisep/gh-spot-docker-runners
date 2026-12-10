@@ -21,6 +21,7 @@ from ghspot.domain.errors import (
 )
 from ghspot.domain.model.labels import LabelSet
 from ghspot.domain.model.target import RepositoryTarget
+from ghspot.infrastructure.github import client as client_module
 from ghspot.infrastructure.github.client import GitHubClient
 
 REPO = RepositoryTarget("tguisep", "gh-spot-docker-runners")
@@ -295,6 +296,34 @@ async def test_an_unchanged_list_is_served_from_the_etag_cache(client: GitHubCli
 
     assert [r.id for r in first] == [r.id for r in second] == [1]
     assert route.calls[1].request.headers["If-None-Match"] == 'W/"abc"'
+
+
+@respx.mock
+async def test_the_etag_cache_keeps_the_most_recent_responses_only(
+    client: GitHubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each workflow run read adds a key. Unbounded, the cache grows with the repository's
+    history for as long as the daemon runs."""
+    monkeypatch.setattr(client_module, "_CACHE_ENTRIES", 2)
+    repositories = [RepositoryTarget("tguisep", name) for name in ("a", "b", "c")]
+    routes = {
+        repository.name: respx.get(f"{BASE}/repos/tguisep/{repository.name}/actions/runners").mock(
+            return_value=httpx.Response(
+                200,
+                json={"total_count": 0, "runners": []},
+                headers={"ETag": f'W/"{repository.name}"'},
+            )
+        )
+        for repository in repositories
+    }
+
+    for repository in repositories:
+        await client.list_runners(repository)
+    await client.list_runners(repositories[0])
+
+    assert "If-None-Match" not in routes["a"].calls[1].request.headers, "a was evicted first"
+    await client.list_runners(repositories[2])
+    assert routes["c"].calls[1].request.headers["If-None-Match"] == 'W/"c"'
 
 
 # ---------------------------------------------------------------- error translation

@@ -153,6 +153,7 @@ class Daemon:
                 containers=result.containers,
                 images=result.images,
                 volumes=result.volumes,
+                records=result.records,
                 reclaimed_mb=round(result.reclaimed_bytes / 1_000_000, 1),
             )
 
