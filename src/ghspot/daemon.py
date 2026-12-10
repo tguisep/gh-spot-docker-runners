@@ -19,12 +19,16 @@ import asyncio
 import contextlib
 import signal
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from ghspot.application.dto import TickReport
 from ghspot.composition import Application
 from ghspot.domain.errors import GhSpotError
 from ghspot.infrastructure.config.settings import load as load_settings
 from ghspot.infrastructure.logging.setup import get_logger
+
+if TYPE_CHECKING:
+    import uvicorn
 
 log = get_logger("ghspot.daemon")
 
@@ -44,6 +48,7 @@ class Daemon:
         self._reloading = asyncio.Event()
         self._stopping_sleep = asyncio.Event()
         self._on_tick = on_tick
+        self._reclaiming: asyncio.Task[None] | None = None
         self.ticks = 0
         self.reloads = 0
 
@@ -67,19 +72,24 @@ class Daemon:
             interval_seconds=self._interval,
         )
 
-        while not self._stopping.is_set():
-            if self._reloading.is_set():
-                await self._reload()
+        # The fleet goes down however the loop ends. A crash that skipped this would leave
+        # runners taking jobs with nothing watching them, which is the one outcome the host
+        # being the master exists to prevent.
+        try:
+            while not self._stopping.is_set():
+                if self._reloading.is_set():
+                    await self._reload()
 
-            await self._tick_once()
-            self.ticks += 1
+                await self._tick_once()
+                self.ticks += 1
 
-            if max_ticks is not None and self.ticks >= max_ticks:
-                break
-            await self._sleep_or_stop()
-
-        await self._retire_the_fleet()
-        log.info("daemon.stopped", ticks=self.ticks, reloads=self.reloads)
+                if max_ticks is not None and self.ticks >= max_ticks:
+                    break
+                await self._sleep_or_stop()
+        finally:
+            await self._stop_reclaiming()
+            await self._retire_the_fleet()
+            log.info("daemon.stopped", ticks=self.ticks, reloads=self.reloads)
 
     async def _tick_once(self) -> None:
         try:
@@ -94,15 +104,43 @@ class Daemon:
         if self._on_tick is not None:
             self._on_tick(report)
 
-        await self._reclaim()
+        self._start_reclaiming()
+
+    def _start_reclaiming(self) -> None:
+        """Start housekeeping in the background, when it is due and not already running.
+
+        In the background because a prune on a large host can take minutes, and the ticks
+        must keep coming while it does. Started after reconciliation rather than before:
+        reconciling is what the daemon is for, and housekeeping should never delay starting a
+        runner someone is waiting on.
+        """
+        if self._reclaiming is not None and not self._reclaiming.done():
+            return
+        if not self._application.housekeeping.due:
+            return
+        self._reclaiming = asyncio.create_task(self._reclaim(), name="housekeeping")
+
+    async def _stop_reclaiming(self) -> None:
+        """Stop waiting for a housekeeping run, so shutdown is not held up by a prune.
+
+        The prune itself runs on a thread and cannot be interrupted. Docker finishes it on
+        its own; the daemon just stops waiting for the answer.
+        """
+        if self._reclaiming is None or self._reclaiming.done():
+            return
+        self._reclaiming.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._reclaiming
 
     async def _reclaim(self) -> None:
-        """Clear what jobs left on the host, when it is due.
-
-        Deliberately after reconciliation rather than before: reconciling is what the daemon
-        is for, and housekeeping should never delay starting a runner someone is waiting on.
-        """
-        result = await self._application.housekeeping()
+        """Clear what jobs left on the host, and never let that end the daemon."""
+        try:
+            result = await self._application.housekeeping()
+        except Exception as error:
+            # Housekeeping is a courtesy to the host. A Docker call that times out or a
+            # socket that drops is logged and tried again at the next interval.
+            log.error("housekeeping.failed", error=str(error), exc_info=True)
+            return
         if result is None:
             return
 
@@ -252,4 +290,23 @@ def _start_api(application: Application, daemon: Daemon) -> asyncio.Task[None] |
         lifespan="off",
     )
     log.info("api.listening", bind=bind)
-    return asyncio.create_task(uvicorn.Server(config).serve())
+    return asyncio.create_task(_serve(uvicorn.Server(config), bind), name="api")
+
+
+async def _serve(server: uvicorn.Server, bind: str) -> None:
+    """Serve the API, and keep the daemon running if it cannot.
+
+    uvicorn answers a port already in use with ``sys.exit(3)``. Inside a task that
+    ``SystemExit`` would end ``asyncio.run`` and the daemon with it, and leave every runner
+    behind. The API is a window on the fleet; losing it is worth a log line, not the fleet.
+    """
+    try:
+        await server.serve()
+    except (SystemExit, OSError) as error:
+        detail = f"uvicorn exited with {error.code}" if isinstance(error, SystemExit) else error
+        log.error(
+            "api.failed",
+            bind=bind,
+            error=str(detail),
+            hint="another process may hold the port; the daemon keeps reconciling without it",
+        )

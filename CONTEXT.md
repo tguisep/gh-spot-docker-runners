@@ -1679,3 +1679,23 @@ A stability review found two ways a fact about the fleet aborted a pool's whole 
 - Several retirements share one turn (`retire_many`, `retire_fleet`), so a fleet still stops concurrently within `TimeoutStopSec`.
 - The lock is per process. `ghspot runner stop` runs in its own process and can still race the daemon. Retirement is idempotent, so the next tick repairs the record.
 - The shutdown log line is now `daemon.retired`, written once the fleet is down, with the count.
+
+## 2026-12-09 — housekeeping and the API can no longer stop the daemon
+
+Two failures ended the daemon and left its runners behind.
+
+- Housekeeping ran outside the guard that protects a tick. docker-py lets a dropped socket or a call past its 60-second timeout through as a raw `requests` exception, which no `except` caught. A prune on a large host can take longer than 60 seconds.
+- uvicorn answers a port already in use with `sys.exit(3)`. Inside the API task, that `SystemExit` ended `asyncio.run`.
+
+The fixes:
+
+- The Docker adapter catches `OSError` along with docker-py's own errors, and raises `BackendError`. `requests` exceptions subclass `OSError`.
+- Prune runs on its own Docker client with a 15-minute timeout. The calls a tick makes keep the 60-second default.
+- Housekeeping runs as a background task, guarded, one run at a time. A failure logs `housekeeping.failed`.
+- The API task catches `SystemExit` and `OSError`, logs `api.failed`, and the loop goes on.
+- `Daemon.run` retires the fleet in a `finally`, so a crash out of the loop still takes the runners down.
+
+### Notes for later
+
+- Shutdown stops waiting for a housekeeping run in progress. The prune thread cannot be interrupted, so the process can stay up until Docker answers. The fleet is already retired by then.
+- `ghspot daemon --once` no longer waits for housekeeping to finish.
