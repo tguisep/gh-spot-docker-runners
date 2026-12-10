@@ -120,6 +120,12 @@ minversion = "8.0"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-ra --strict-markers --strict-config"
+# A leaked connection, socket or file surfaces as a ResourceWarning from a finalizer. Failing
+# on it keeps leaks from coming back unnoticed.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 markers = [
     "docker: requires a reachable Docker daemon",
     "e2e: requires a real GitHub token and a throwaway repository",
