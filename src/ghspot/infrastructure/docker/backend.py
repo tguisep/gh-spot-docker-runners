@@ -26,6 +26,7 @@ from docker.types import DeviceRequest
 from ghspot.domain.errors import BackendError, ImageNotFoundError
 from ghspot.domain.ports.backend import (
     PROTECTED_IMAGE_LABEL,
+    RUNNER_CONTAINER_LABEL,
     ContainerSpec,
     ContainerStatus,
     ContainerUsage,
@@ -244,11 +245,15 @@ class DockerRunnerBackend:
                     return None
 
             if request.containers_older_than is not None:
-                # Stopped only — Docker's container prune never touches a running one.
+                # Stopped only — Docker's container prune never touches a running one. Runner
+                # containers are left to the reconciler, which keeps their output first.
                 result = attempt(
                     "containers",
                     lambda: self._client.containers.prune(
-                        filters={"until": _duration(request.containers_older_than)}
+                        filters={
+                            "until": _duration(request.containers_older_than),
+                            "label!": RUNNER_CONTAINER_LABEL,
+                        }
                     ),
                 )
                 if result:
