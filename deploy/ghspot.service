@@ -17,13 +17,15 @@
 [Unit]
 Description=ghspot — self-hosted GitHub Actions runners on Docker
 Documentation=https://github.com/tguisep/gh-spot-docker-runners
+# Wants, not Requires. With Requires, `systemctl stop docker` stopped ghspot too, and
+# starting Docker again did not bring it back. The daemon tolerates Docker going away: its
+# ticks fail until Docker answers again, then carry on.
 After=docker.service network-online.target
-Wants=network-online.target
-Requires=docker.service
+Wants=docker.service network-online.target
 
-# Give up after five rapid failures rather than retrying forever. A configuration mistake
-# would otherwise loop every ten seconds, burying the one useful line in the journal under
-# thousands of identical ones. Failing loudly is what gets it looked at.
+# Give up after five rapid failures rather than retrying forever. A crash loop would
+# otherwise bury the one useful line in the journal under thousands of identical ones.
+# Configuration mistakes do not get that far: see RestartPreventExitStatus below.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -47,6 +49,11 @@ EnvironmentFile=-/etc/ghspot/env
 
 Restart=always
 RestartSec=10s
+
+# 78 is EX_CONFIG: the configuration or a credential is wrong. Restarting cannot fix that, so
+# the unit stops at the first failure with the reason as the last thing in the journal. Fix
+# it, then `systemctl start ghspot`.
+RestartPreventExitStatus=78
 
 # On stop the daemon takes the fleet with it: the host is the master, and a runner outliving
 # the process that made it keeps taking jobs with nothing enforcing its timeouts. Jobs in

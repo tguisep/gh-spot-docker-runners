@@ -57,7 +57,7 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
        container to boot.
     3. Never exceed ``max_runners``, and never start more than ``max_launch_per_tick`` at once.
     4. Retire runners that have been idle longer than ``idle_timeout``, but never below
-       ``min_idle``.
+       ``min_idle``. Retire idle runners above ``max_runners`` at once, whatever the mode.
     5. Kill runners whose job has overrun ``max_job_duration``.
     6. Fail runners that have not come online within ``BOOT_TIMEOUT``.
 
@@ -112,6 +112,16 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
         if surplus:
             reasons.append(f"{len(surplus)} runner(s) above max_idle={keep.ceiling}")
             retire = [*retire, *surplus]
+
+    # 4b. a pool holding more than max_runners — after a reload or a restart lowered it —
+    # gives back its idle surplus. Like the reaps above, only when nothing is waiting: a busy
+    # runner finishes its job and leaves anyway, and no replacement is started while the pool
+    # is over its ceiling, so the pool converges without cancelling anybody's work.
+    if not servable:
+        over = _above_max_runners(pool, [r.id for r in retire], going_ids, now)
+        if over:
+            reasons.append(f"{len(over)} idle runner(s) above max_runners={spec.max_runners}")
+            retire = [*retire, *over]
 
     # 5. kill the overrunning
     if overrunning:
@@ -182,6 +192,29 @@ def _above_the_warm_ceiling(
         reverse=True,
     )
     return idle[: max(0, len(idle) - ceiling)]
+
+
+def _above_max_runners(
+    pool: RunnerPool,
+    already_going: Sequence[RunnerId],
+    overrunning: set[RunnerId],
+    now: datetime,
+) -> list[Runner]:
+    """Idle runners beyond the pool's ceiling, once what is already leaving is counted.
+
+    Newest first, the opposite of the timeout reaper: those are the ones a lowered ceiling
+    no longer has room for, and the oldest keep their place in line for the next job.
+    """
+    going = set(already_going) | overrunning
+    staying = [runner for runner in pool.active if runner.id not in going]
+    surplus = len(staying) - pool.spec.max_runners
+    if surplus <= 0:
+        return []
+    idle = sorted(
+        (runner for runner in staying if runner.state is RunnerState.IDLE),
+        key=lambda runner: runner.idle_for(now),
+    )
+    return idle[:surplus]
 
 
 def _overrunning(pool: RunnerPool, now: datetime) -> list[Runner]:

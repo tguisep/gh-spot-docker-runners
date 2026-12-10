@@ -78,6 +78,17 @@ docker run --rm \
         [ -x "${EXEC}" ] || fail "the unit ExecStart (${EXEC}) is not executable"
         echo "    ok: ExecStart resolves to ${EXEC}"
 
+        # Requires would stop ghspot with Docker and leave it stopped once Docker came back.
+        # Exit 78 is a configuration error, which a restart cannot fix. Checked here and not
+        # in Molecule, which installs the last released package rather than this one.
+        UNIT=/lib/systemd/system/ghspot.service
+        grep -q "^Wants=.*docker\.service" "${UNIT}" || fail "the unit does not want docker.service"
+        grep -q "^Requires=.*docker\.service" "${UNIT}" \
+            && fail "the unit requires docker.service, so stopping Docker stops ghspot for good"
+        grep -q "^RestartPreventExitStatus=.*\b78\b" "${UNIT}" \
+            || fail "the unit keeps restarting on a configuration error (exit 78)"
+        echo "    ok: unit survives Docker restarting and stops on a configuration error"
+
         ghspot config validate --config /etc/ghspot/config.toml >/dev/null \
             || fail "the shipped config does not load"
         echo "    ok: shipped config validates"
