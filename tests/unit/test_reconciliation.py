@@ -780,6 +780,34 @@ async def test_our_own_stray_is_still_reaped() -> None:
 
 
 @pytest.mark.anyio
+async def test_pools_sharing_a_repository_leave_each_other_s_booting_runners_alone() -> None:
+    """The sweep used to check a listing against one pool's records. Two pools on one
+    repository share one runner list, so pool B saw pool A's runner as a stray and deleted its
+    registration while it booted — the one moment a runner of ours is always offline."""
+    harness = build(make_spec(name="small", min_idle=1), make_spec(name="large"))
+
+    await harness.service.tick()
+    assert len(harness.backend.created) == 1
+    await harness.service.tick()
+
+    assert harness.forge.deleted == []
+
+
+@pytest.mark.anyio
+async def test_a_stray_on_a_shared_repository_is_deleted_once() -> None:
+    """Sweeping per target rather than per pool must still sweep — and only once."""
+    harness = build(make_spec(name="small"), make_spec(name="large"), host="box-a")
+    harness.forge.runners[900] = ForgeRunner(
+        id=900, name="ghspot-box-a-small-deadbeef", status="offline", busy=False, labels=LABELS
+    )
+
+    report = await harness.service.tick()
+
+    assert harness.forge.deleted == [900]
+    assert report.repaired == 1
+
+
+@pytest.mark.anyio
 async def test_a_runner_registers_under_this_host_s_name() -> None:
     """The name is what makes ownership decidable, so it has to carry the host."""
     harness = build(host="box-a")
