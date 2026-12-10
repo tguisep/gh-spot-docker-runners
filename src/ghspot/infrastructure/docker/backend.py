@@ -1,7 +1,9 @@
 """The Docker adapter.
 
-The Docker SDK is synchronous, so every call is pushed onto a worker thread. The port is
-async because the daemon is, not because Docker is.
+The Docker SDK is synchronous, so every call is pushed onto a worker thread: the reconciler's
+calls on one pool, usage sampling on another, so a burst of slow samples cannot hold up a tick
+(see :mod:`ghspot.infrastructure.workers`). The port is async because the daemon is, not
+because Docker is.
 
 Removal is deliberately ours rather than ``auto_remove``: a container that deletes itself the
 instant it exits takes its exit code with it, and the reconciler needs to see that a runner
@@ -33,9 +35,15 @@ from ghspot.domain.ports.backend import (
     PruneReport,
     PruneRequest,
 )
+from ghspot.infrastructure.workers import DOCKER, DOCKER_USAGE
 from ghspot.paths import build_command
 
 DOCKER_SOCKET = "/var/run/docker.sock"
+
+
+#: How long a usage sample is reused. The dashboard asks every five seconds, so one tab still
+#: gets a fresh sample each time, while tabs that ask within the same few seconds share one.
+USAGE_MAX_AGE_SECONDS = 3.0
 
 
 class DockerRunnerBackend:
@@ -47,6 +55,10 @@ class DockerRunnerBackend:
         # turns one into the other, so the backend has to remember it between probes — the
         # only state on this adapter, and losing it costs one tick of one gauge.
         self._io_sample: _IoSample | None = None
+        # Usage samples by container: when each was started, and the task taking it. Every
+        # open dashboard asks for every container, so callers inside the same window share one
+        # sample rather than each costing Docker a second or two.
+        self._samples: dict[str, tuple[float, asyncio.Task[ContainerUsage | None]]] = {}
 
     async def create(self, spec: ContainerSpec) -> str:
         def run() -> str:
@@ -61,7 +73,7 @@ class DockerRunnerBackend:
                 raise BackendError(f"could not start {spec.name!r}: {error}") from error
             return str(container.id)
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def stop(self, container_id: str, timeout_seconds: int = 30) -> None:
         await self._act(container_id, lambda c: c.stop(timeout=timeout_seconds), "stop")
@@ -81,7 +93,7 @@ class DockerRunnerBackend:
             except (APIError, DockerException) as error:
                 raise BackendError(f"could not inspect {container_id}: {error}") from error
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def list_owned(self, label_selector: Mapping[str, str]) -> Sequence[ContainerStatus]:
         filters = {"label": [f"{key}={value}" for key, value in label_selector.items()]}
@@ -93,7 +105,7 @@ class DockerRunnerBackend:
                 raise BackendError(f"could not list containers: {error}") from error
             return [_to_status(container) for container in containers]
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def host_load(self) -> HostLoad:
         """What the machine looks like right now.
@@ -135,7 +147,7 @@ class DockerRunnerBackend:
                 io_percent=self._io_percent(path),
             )
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     def _io_percent(self, root: str | None) -> float | None:
         """How busy Docker's disk has been since the last time this was asked.
@@ -172,9 +184,10 @@ class DockerRunnerBackend:
     async def usage(self, container_ids: Sequence[str]) -> Mapping[str, ContainerUsage]:
         """Sample CPU and memory for each container.
 
-        One `stats(stream=False)` call per container, run together on the executor: the
-        Engine answers each in a hundred milliseconds or so, and sampling a fleet serially
-        would make the whole listing feel broken.
+        One `stats(stream=False)` call per container, run together on their own pool. The
+        Engine takes one to two seconds per sample, since it waits for a second reading to
+        compute CPU; sampling a fleet serially would make the whole listing feel broken. A
+        sample started less than :data:`USAGE_MAX_AGE_SECONDS` ago, finished or not, is reused.
 
         A container that has gone between the listing and this call is skipped rather than
         raising: with ephemeral runners that is the expected case, not a fault.
@@ -189,8 +202,25 @@ class DockerRunnerBackend:
                 return None
             return _usage_from_stats(container_id, raw)
 
-        async def one(container_id: str) -> ContainerUsage | None:
-            return await asyncio.to_thread(sample, container_id)
+        now = time.monotonic()
+        loop = asyncio.get_running_loop()
+        # Kept: samples still running, or recent enough to reuse. A sample from another event
+        # loop is dropped whatever its age; nothing could await it from this one.
+        self._samples = {
+            container_id: (started, task)
+            for container_id, (started, task) in self._samples.items()
+            if task.get_loop() is loop
+            and (now - started < USAGE_MAX_AGE_SECONDS or not task.done())
+        }
+
+        def one(container_id: str) -> asyncio.Future[ContainerUsage | None]:
+            held = self._samples.get(container_id)
+            if held is None:
+                task = asyncio.ensure_future(DOCKER_USAGE.run(sample, container_id))
+                held = self._samples[container_id] = (now, task)
+            # Shielded: a caller that goes away, such as a closed dashboard tab, must not
+            # cancel the sample the other callers are waiting on.
+            return asyncio.shield(held[1])
 
         sampled = await asyncio.gather(*(one(cid) for cid in container_ids))
         return {usage.container_id: usage for usage in sampled if usage is not None}
@@ -206,7 +236,7 @@ class DockerRunnerBackend:
                 raise BackendError(f"could not read logs for {container_id}: {error}") from error
             return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def image_exists(self, image: str) -> bool:
         def run() -> bool:
@@ -218,7 +248,7 @@ class DockerRunnerBackend:
                 raise BackendError(f"could not inspect the image {image!r}: {error}") from error
             return True
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def prune(self, request: PruneRequest) -> PruneReport:
         """Reclaim what jobs left behind.
@@ -305,7 +335,7 @@ class DockerRunnerBackend:
                 errors=tuple(errors),
             )
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def ping(self) -> bool:
         """Whether the daemon is reachable — used by ``ghspot doctor``."""
@@ -316,7 +346,7 @@ class DockerRunnerBackend:
             except (APIError, DockerException) as error:
                 raise BackendError(f"the Docker daemon is not reachable: {error}") from error
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def _act(self, container_id: str, action: Any, verb: str) -> None:
         """Apply an action to a container, treating an absent container as success.
@@ -333,7 +363,7 @@ class DockerRunnerBackend:
             except (APIError, DockerException) as error:
                 raise BackendError(f"could not {verb} {container_id}: {error}") from error
 
-        await asyncio.to_thread(run)
+        await DOCKER.run(run)
 
 
 def _connect() -> Any:

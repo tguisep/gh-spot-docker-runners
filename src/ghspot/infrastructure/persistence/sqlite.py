@@ -5,13 +5,13 @@ forge on every tick, so a lost or rolled-back database costs history and nothing
 next tick adopts the containers back. That is why there is no locking here, and why a write
 failure is never allowed to abort a tick.
 
-The SDK is synchronous, so calls run on a worker thread; the connection is created per
-operation, which is cheap for SQLite and avoids threading a single connection across them.
+The SDK is synchronous, so calls run on a worker thread, on a pool of their own (see
+:mod:`ghspot.infrastructure.workers`). The connection is created per operation, which is
+cheap for SQLite and avoids threading a single connection across them.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -34,6 +34,7 @@ from ghspot.domain.model.queue import (
 )
 from ghspot.domain.model.runner import Runner, RunnerId, RunnerState
 from ghspot.domain.model.target import OrganizationTarget, RepositoryTarget, parse_target
+from ghspot.infrastructure.workers import SQLITE
 
 SCHEMA_VERSION = 2
 
@@ -119,13 +120,13 @@ class SqliteStore:
 
     async def _run(self, work: Any) -> Any:
         if not self._prepared:
-            await asyncio.to_thread(self.prepare)
+            await SQLITE.run(self.prepare)
 
         def call() -> Any:
             with self.connect() as connection:
                 return work(connection)
 
-        return await asyncio.to_thread(call)
+        return await SQLITE.run(call)
 
 
 class SqliteRunnerRepository(SqliteStore):
