@@ -22,7 +22,7 @@ from ghspot.domain.errors import GhSpotError
 from ghspot.domain.model.job import QueuedJob
 from ghspot.domain.model.pool import PoolSpec, RunnerPool
 from ghspot.domain.model.runner import Runner, RunnerId, RunnerState, owner_prefix
-from ghspot.domain.model.target import OrganizationTarget, RepositoryTarget
+from ghspot.domain.model.target import GitHubTarget, OrganizationTarget, RepositoryTarget
 from ghspot.domain.policy.admission import (
     Admission,
     CapacityLimits,
@@ -102,6 +102,15 @@ class CredentialGroup:
     forge: ForgeClient
     provision: ProvisionRunner
     retire: RetireRunner
+
+
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    """One target's runner list as the forge reported it this tick, and how it was read."""
+
+    group: CredentialGroup
+    target: GitHubTarget
+    runners: Mapping[int, ForgeRunner]
 
 
 class ReconciliationService:
@@ -185,6 +194,8 @@ class ReconciliationService:
 
         demand_by_repository: dict[RepositoryTarget, Sequence[QueuedJob]] = {}
         repositories_by_org: dict[OrganizationTarget, Sequence[RepositoryTarget]] = {}
+        listings: dict[tuple[str, GitHubTarget], _Listing] = {}
+        tracked: set[int] = set()
         unreadable: list[str] = []
 
         # Every pool is planned before anything acts, because how many runners the host can
@@ -198,7 +209,7 @@ class ReconciliationService:
                 demand = await self._demand_for(
                     configuration, demand_by_repository, repositories_by_org
                 )
-                pool, repairs = await self._observe(configuration, containers)
+                pool, repairs = await self._observe(configuration, containers, listings, tracked)
                 repaired += repairs
 
                 servable = [job for job in demand if spec.can_serve(job)]
@@ -232,6 +243,10 @@ class ReconciliationService:
                     # tick. Said out loud in the snapshot, because an empty queue view and an
                     # unread one look identical to whoever reads it.
                     unreadable.append(str(spec.target))
+
+        # After every pool, not inside each one: a target can be watched by several pools, and
+        # its runner list holds all of their runners. Only the whole host knows which are ours.
+        repaired += await self._delete_stray_registrations(listings, tracked)
 
         admission, load = await self._admit(planned)
         notes.extend(admission.reasons)
@@ -348,10 +363,16 @@ class ReconciliationService:
         self,
         configuration: PoolConfiguration,
         containers: Mapping[RunnerId, ContainerStatus],
+        listings: dict[tuple[str, GitHubTarget], _Listing],
+        tracked: set[int],
     ) -> tuple[RunnerPool, int]:
         """Rebuild one pool from reality, repairing drift as it is found.
 
-        Returns the reconstructed pool and how many divergences were corrected.
+        Returns the reconstructed pool and how many divergences were corrected. The forge's
+        runner list is read once per credential and target and kept in ``listings``, which is
+        what the stray sweep works from once every pool has been observed. The GitHub ids of
+        the records seen here go into ``tracked``, so a runner this tick retires is not then
+        swept as a stray it no longer has a record for.
         """
         spec = configuration.spec
         group = self._group(configuration)
@@ -363,9 +384,15 @@ class ReconciliationService:
             for runner in await self._runners.list_for_pool(spec.name)
             if not runner.is_terminal
         }
-        forge_runners = {
-            runner.id: runner for runner in await group.forge.list_runners(spec.target)
-        }
+        key = (configuration.credential, spec.target)
+        if key not in listings:
+            listed_runners = await group.forge.list_runners(spec.target)
+            listings[key] = _Listing(
+                group=group,
+                target=spec.target,
+                runners={runner.id: runner for runner in listed_runners},
+            )
+        forge_runners = listings[key].runners
         pool_containers = {
             runner_id: status
             for runner_id, status in containers.items()
@@ -381,6 +408,12 @@ class ReconciliationService:
                 records[runner_id] = adopted
                 repaired += 1
 
+        tracked.update(
+            runner.github_runner_id
+            for runner in records.values()
+            if runner.github_runner_id is not None
+        )
+
         pool = RunnerPool(spec=spec)
         for runner in records.values():
             container = pool_containers.get(runner.id)
@@ -392,9 +425,8 @@ class ReconciliationService:
             if await self._settle(group, runner, container, listed, now):
                 repaired += 1
             if not runner.is_terminal:
-                pool.admit(runner)
+                pool.include(runner)
 
-        repaired += await self._delete_stray_registrations(group, spec, forge_runners, records)
         return pool, repaired
 
     async def _settle(
@@ -435,6 +467,14 @@ class ReconciliationService:
             await self._retire(group, runner, "container exited")
             return False
 
+        # From here on the container is running. A record still REGISTERED means the daemon
+        # died between starting it and writing that down: catch the record up first, or every
+        # move below is refused and the pool stops reconciling until the runner leaves.
+        caught_up = False
+        if runner.state is RunnerState.REGISTERED:
+            runner.attach_container(status.id, at=now)
+            caught_up = True
+
         if listed is None:
             # Running container, but GitHub no longer lists the runner: a just-in-time runner
             # de-registers itself the moment its job ends, so this is the normal end of life
@@ -442,21 +482,23 @@ class ReconciliationService:
             await self._retire(group, runner, "de-registered by the forge")
             return False
 
+        # What GitHub reports is a fact, so only the moves the state machine allows are taken
+        # from it. A busy runner reported online and idle has just finished its job: a
+        # just-in-time runner shows that for a few seconds before it de-registers. It stays
+        # BUSY until it is gone; moving it back to IDLE is refused, and that refusal used to
+        # abort the whole pool's tick.
         if listed.busy:
-            runner.assign_job(None, at=now)
-        elif listed.is_online:
+            if runner.state in {RunnerState.STARTING, RunnerState.IDLE}:
+                runner.assign_job(None, at=now)
+        elif listed.is_online and runner.state is RunnerState.STARTING:
             runner.mark_online(at=now)
 
         await self._runners.save(runner)
         await self._flush(runner)
-        return False
+        return caught_up
 
     async def _delete_stray_registrations(
-        self,
-        group: CredentialGroup,
-        spec: PoolSpec,
-        forge_runners: Mapping[int, ForgeRunner],
-        records: Mapping[RunnerId, Runner],
+        self, listings: Mapping[tuple[str, GitHubTarget], _Listing], tracked: set[int]
     ) -> int:
         """Delete runners GitHub lists that **this daemon** minted but no longer tracks.
 
@@ -468,24 +510,45 @@ class ReconciliationService:
         strays: A reaps B's registration, B re-registers, and the two fight for as long as both
         are up.
 
+        What counts as tracked is every record this tick observed plus every active one in the
+        store, across all pools on this host — not one pool's. Several
+        pools can watch one target, and its runner list holds all of their runners. Checked
+        against one pool's records, pool B saw pool A's runners as strays and deleted each one
+        while it booted, which is exactly when a runner is offline. A's container then failed
+        to connect, was replaced, and the replacement met the same end.
+
         A daemon with no host configured falls back to `ghspot-`, which is the old behaviour
         and the old hazard — but `[daemon].host` defaults to the system hostname, so reaching
         that requires setting it to something empty on purpose.
         """
-        known = {runner.github_runner_id for runner in records.values()}
+        if not listings:
+            return 0
+
+        known = set(tracked)
+        known.update(
+            runner.github_runner_id
+            for runner in await self._runners.list_active()
+            if runner.github_runner_id is not None
+        )
         mine = owner_prefix(self._host)
+        swept: set[tuple[GitHubTarget, int]] = set()
         repaired = 0
 
-        for listed in forge_runners.values():
-            if listed.id in known or not listed.name.startswith(mine):
-                continue
-            if listed.is_online or listed.busy:
-                continue
-            try:
-                await group.forge.delete_runner(spec.target, listed.id)
-                repaired += 1
-            except GhSpotError:
-                pass
+        for listing in listings.values():
+            for listed in listing.runners.values():
+                if listed.id in known or not listed.name.startswith(mine):
+                    continue
+                if listed.is_online or listed.busy:
+                    continue
+                # Two credentials can list the same target; the registration goes once.
+                if (listing.target, listed.id) in swept:
+                    continue
+                swept.add((listing.target, listed.id))
+                try:
+                    await listing.group.forge.delete_runner(listing.target, listed.id)
+                    repaired += 1
+                except GhSpotError:
+                    pass
 
         return repaired
 

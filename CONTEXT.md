@@ -1644,6 +1644,30 @@ version and finding the ceiling doesn't work.
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
 
+## 2026-12-09 — pools on one repository stop deleting each other's runners
+
+The stray sweep compared a target's runner list with one pool's records. Several pools can watch one repository, and its runner list holds all of their runners. Pool B saw pool A's runners as strays and deleted each registration while the runner booted, the one moment it is always offline. A's container then failed to connect and was replaced, and on a loaded host the replacement met the same end.
+
+The sweep now runs once per tick, after every pool is observed. It skips any registration known to a record this tick observed, or to an active record in the store, across all pools.
+
+### Notes for later
+
+- The runner list is now read once per credential and target per tick, not once per pool.
+- Records this tick retired still count as known. Otherwise the sweep deletes their registration a second time and reports it as a repair.
+
+## 2026-12-09 — observations no longer stop a pool
+
+A stability review found two ways a fact about the fleet aborted a pool's whole tick.
+
+**A finished runner looked idle.** A just-in-time runner that has finished its job shows online and not busy for a few seconds before it de-registers. `_settle` moved it from BUSY to IDLE, the state machine refused, and the error aborted the pool: no launch, no reap, no overrun kill. GitHub's report now applies only where the state machine allows it, and a BUSY runner stays BUSY until it is gone. A record left REGISTERED by a crash after its container started is caught up to STARTING first, and counted as a repair.
+
+**A pool above its ceiling.** `RunnerPool.admit` refuses a runner past `max_runners`, and `_observe` used it to rebuild the pool. After a reload lowered the ceiling, every tick of that pool failed, so idle timeouts never fired and the surplus never drained. Observation now uses `include`, which records what exists. The plan retires idle runners above `max_runners` when nothing is queued, newest first, in every `pm` mode.
+
+### Notes for later
+
+- `admit` still refuses past the ceiling. It guards a decision; `include` records a fact.
+- Surplus is not reaped while jobs are queued, the same rule as `idle_timeout`. No replacement starts while the pool is over its ceiling, so busy runners leave after their job and the pool converges.
+
 ## 2026-12-09 — one change to the fleet at a time
 
 `POST /reconcile` called the reconciler directly while the loop could be in its own tick. Both saw the same headroom and both launched: a test with `max_runners = 2` got four containers. A stop from the API could also save a stale copy of a runner over a newer state.

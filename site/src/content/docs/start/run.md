@@ -101,6 +101,8 @@ every runner where it is, which is what makes changing a label routine rather th
 scheduled around the builds. A file that no longer parses is **refused**, logged as
 `reload.rejected`, and the daemon carries on with what it had.
 
+Lowering `max_runners` below what a pool holds starts nothing new in that pool. On the next tick with an empty queue, its idle runners above the new ceiling are retired. Busy runners finish their jobs.
+
 `TimeoutStopSec=300` covers finishing the current tick and stopping every container. They stop
 concurrently, so it is one container's grace period rather than the sum of them.
 
