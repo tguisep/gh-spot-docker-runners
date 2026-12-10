@@ -78,6 +78,11 @@ flowchart TD
 Nothing is carried between ticks: one that raises is logged and dropped, because the next
 re-derives everything from scratch.
 
+Each pool's share of a tick has a deadline: two minutes plus `stop_timeout`. A pool that
+overruns it is reported as `[pool] gave up after Ns`, and the tick moves on to the next pool.
+What it left undone is picked up by the next tick, like everything else. Runners reaped in
+the same tick are stopped together, not one after another.
+
 That is why the SQLite database is a *projection*. Wipe it and the next tick adopts the running
 containers back from their own labels — it costs history, never correctness, and a test asserts
 exactly that.

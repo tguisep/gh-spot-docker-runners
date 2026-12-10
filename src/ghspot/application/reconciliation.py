@@ -41,6 +41,12 @@ from ghspot.domain.ports.system import Clock, EventPublisher
 #: of a crash. Generous enough to never race a slow container start.
 REGISTRATION_GRACE = timedelta(minutes=5)
 
+#: How long one pool's share of a tick may run before the tick gives up on it and moves on to
+#: the next pool. Every Docker and GitHub call under it has a timeout of its own; this is the
+#: backstop for when they add up, so one stuck pool cannot hold up the others. The daemon adds
+#: its `stop_timeout`, which a pool's retirements may each spend waiting for a runner to exit.
+POOL_DEADLINE = timedelta(minutes=2)
+
 #: Runner names this daemon mints all start here, so a foreign runner in the same repository
 #: is never mistaken for our orphan and deleted.
 NAME_PREFIX = "ghspot-"
@@ -126,8 +132,10 @@ class ReconciliationService:
         capacity: CapacityLimits | None = None,
         host: str = "",
         queue: QueueSnapshots | None = None,
+        pool_deadline: timedelta = POOL_DEADLINE,
     ) -> None:
         self._pools = list(pools)
+        self._pool_deadline = pool_deadline.total_seconds()
         self._host = host
         self._credentials = dict(credentials)
         self._backend = backend
@@ -206,41 +214,45 @@ class ReconciliationService:
 
         for configuration in self._pools:
             spec = configuration.spec
+            deadline = asyncio.timeout(self._pool_deadline)
             try:
-                demand = await self._demand_for(
-                    configuration, demand_by_repository, repositories_by_org
-                )
-                pool, repairs = await self._observe(configuration, containers, listings, tracked)
-                repaired += repairs
+                async with deadline:
+                    demand = await self._demand_for(
+                        configuration, demand_by_repository, repositories_by_org
+                    )
+                    pool, repairs = await self._observe(
+                        configuration, containers, listings, tracked
+                    )
+                    repaired += repairs
 
-                servable = [job for job in demand if spec.can_serve(job)]
-                queued_total += len(servable)
+                    servable = [job for job in demand if spec.can_serve(job)]
+                    queued_total += len(servable)
 
-                plan = plan_scaling(pool, demand, self._clock.now())
-                notes.extend(f"[{spec.name}] {reason}" for reason in plan.reasons)
+                    plan = plan_scaling(pool, demand, self._clock.now())
+                    notes.extend(f"[{spec.name}] {reason}" for reason in plan.reasons)
 
-                for runner_id in plan.terminate:
-                    if await self._retire_by_id(
-                        configuration, pool, runner_id, "job overran", force=True
-                    ):
-                        terminated += 1
+                    count, failures = await self._retire_all(
+                        configuration, pool, plan.terminate, "job overran", force=True
+                    )
+                    terminated += count
+                    errors.extend(f"[{spec.name}] {failure}" for failure in failures)
 
-                for runner_id in plan.stalled:
-                    stalled = await self._fail_stalled(configuration, pool, runner_id)
-                    if stalled is not None:
-                        terminated += 1
-                        errors.append(f"[{spec.name}] {stalled}")
+                    for runner_id in plan.stalled:
+                        stalled = await self._fail_stalled(configuration, pool, runner_id)
+                        if stalled is not None:
+                            terminated += 1
+                            errors.append(f"[{spec.name}] {stalled}")
 
-                for runner_id in plan.retire:
-                    if await self._retire_by_id(
-                        configuration, pool, runner_id, "idle timeout", force=False
-                    ):
-                        retired += 1
+                    count, failures = await self._retire_all(
+                        configuration, pool, plan.retire, "idle timeout", force=False
+                    )
+                    retired += count
+                    errors.extend(f"[{spec.name}] {failure}" for failure in failures)
 
                 planned.append((configuration, pool, plan))
 
-            except GhSpotError as error:
-                errors.append(f"[{spec.name}] {error}")
+            except (GhSpotError, TimeoutError) as error:
+                errors.append(f"[{spec.name}] {self._failure(error, deadline)}")
                 # Whether *anything* this pool watches was actually read this tick. A pool
                 # whose repositories were all already cached by an earlier pool has no gap —
                 # only a pool that found nothing readable does.
@@ -263,9 +275,14 @@ class ReconciliationService:
             allowed = admission.for_pool(spec.name)
             if allowed == 0:
                 continue
-            started_now, failures = await self._launch(configuration, allowed)
-            launched += started_now
-            errors.extend(f"[{spec.name}] {failure}" for failure in failures)
+            deadline = asyncio.timeout(self._pool_deadline)
+            try:
+                async with deadline:
+                    started_now, failures = await self._launch(configuration, allowed)
+                launched += started_now
+                errors.extend(f"[{spec.name}] {failure}" for failure in failures)
+            except (GhSpotError, TimeoutError) as error:
+                errors.append(f"[{spec.name}] {self._failure(error, deadline)}")
 
         await self._record_queue(planned, demand_by_repository, admission, load, notes, unreadable)
 
@@ -689,6 +706,47 @@ class ReconciliationService:
         runner.fail(at=self._clock.now(), reason=reason)
         await self._retire_by_id(configuration, pool, runner_id, reason, force=True)
         return f"{runner.name} {reason}; its last log lines are kept: ghspot runner logs"
+
+    def _failure(self, error: Exception, deadline: asyncio.Timeout) -> str:
+        """What to report for a pool that failed. A ``TimeoutError`` that is not the pool's
+        own deadline is a bug somewhere below, and is raised like any other."""
+        if isinstance(error, TimeoutError):
+            if not deadline.expired():
+                raise error
+            return (
+                f"gave up after {self._pool_deadline:.0f}s; "
+                "what was left of this pool's work waits for the next tick"
+            )
+        return str(error)
+
+    async def _retire_all(
+        self,
+        configuration: PoolConfiguration,
+        pool: RunnerPool,
+        runner_ids: Sequence[RunnerId],
+        reason: str,
+        *,
+        force: bool,
+    ) -> tuple[int, list[str]]:
+        """Retire several runners together: how many went, and why the others did not.
+
+        A graceful stop waits up to ``stop_timeout`` for its runner to exit. In sequence, ten
+        idle runners reaped at once would hold the tick for five minutes.
+        """
+        outcomes = await asyncio.gather(
+            *(
+                self._retire_by_id(configuration, pool, runner_id, reason, force=force)
+                for runner_id in runner_ids
+            ),
+            return_exceptions=True,
+        )
+        failures: list[str] = []
+        for outcome in outcomes:
+            if isinstance(outcome, GhSpotError):
+                failures.append(str(outcome))
+            elif isinstance(outcome, BaseException):
+                raise outcome
+        return sum(1 for outcome in outcomes if outcome is True), failures
 
     async def _retire_by_id(
         self,

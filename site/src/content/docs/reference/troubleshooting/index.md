@@ -14,6 +14,8 @@ description: "Symptoms, what causes them, and what to do."
 | Daemon exits immediately, `status=78/CONFIG` | Configuration or credential | `ghspot config validate` names the field, `ghspot doctor` the credential |
 | `tick.error` with `could not reach the Docker daemon` | Docker is down or still starting | Start Docker. The daemon keeps running and carries on once Docker answers |
 | `ImageNotFoundError` | Image not built here | `ghspot image build <variant>` |
+| `ImageNotFoundError ... pulling it in the background` | A registry image not yet on this host | Wait for the pull. If it says `the last pull failed`, check the name and `docker login` |
+| `[pool] gave up after Ns` | One pool's share of a tick overran its deadline: a hung Docker or GitHub call | Usually clears on the next tick. Persisting → check `docker info` and GitHub's status |
 | Jobs cannot run `docker` | Socket off, or wrong `DOCKER_GID` in the image | `docker_socket = true`; rebuild the image on this host |
 | `ghspot: command not found` | `uv sync` installs to `.venv/`, not `PATH` | `uv run ghspot`, or `uv tool install .` |
 

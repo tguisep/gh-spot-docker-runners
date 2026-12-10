@@ -16,6 +16,7 @@ from ghspot.application.commands.provision import ProvisionRunner
 from ghspot.application.commands.retire import RetireRunner
 from ghspot.application.dto import TickReport
 from ghspot.application.reconciliation import (
+    POOL_DEADLINE,
     CredentialGroup,
     ReconciliationService,
 )
@@ -254,6 +255,7 @@ def build(settings: Settings, *, backend: DockerRunnerBackend | None = None) -> 
         capacity=settings.capacity,
         host=settings.daemon.host,
         queue=queue,
+        pool_deadline=POOL_DEADLINE + settings.daemon.stop_timeout,
     )
 
     keep = settings.housekeeping
