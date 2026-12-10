@@ -9,6 +9,8 @@ description: "Symptoms, what causes them, and what to do."
 | `ghspot queue` shows nothing at all | The daemon has not written a reading | It is not running, or has not finished its first tick. The heading says which |
 | Nothing starts, every pool has room | The host is at a high-water mark | `ghspot queue` names which: cpu, memory, disk full, or disk busy |
 | Runner shows `Offline` on github.com | Normal between ticks | Leave it. Persisting past a few ticks → check `tick.error` |
+| `tick.error` with `launch failed` | GitHub refused the registration | The message says why: often the runner group, or a permission the credential lacks |
+| `tick.error` with `not online after 300s of booting` | The runner process never connected | `ghspot runner logs <ref>` shows its last lines |
 | Daemon exits immediately | Configuration | `ghspot config validate` names the field |
 | `ImageNotFoundError` | Image not built here | `ghspot image build <variant>` |
 | Jobs cannot run `docker` | Socket off, or wrong `DOCKER_GID` in the image | `docker_socket = true`; rebuild the image on this host |

@@ -1643,3 +1643,20 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — launches that fail say so, and stuck runners are replaced
+
+Two ways a pool could stop serving jobs without a word:
+
+- `_launch` discarded every exception from provisioning. Provisioning saves the record as PENDING before it asks GitHub for a JIT config, and left it PENDING when GitHub refused. PENDING holds a slot for `REGISTRATION_GRACE` (5 minutes), so a pool with a wrong runner group filled its own headroom and the host's with runners that did not exist, and the report said `launched=0` with no error.
+- STARTING had no timeout and counted as available. A runner that never connected covered a queued job forever.
+
+The fixes:
+
+- Provisioning fails the record when registration raises, through the same `_abandon` path a failed container already used. `_launch` returns one error line per distinct failure, with a count, into the tick's `errors`.
+- `plan_scaling` puts STARTING runners older than `BOOT_TIMEOUT` (5 minutes, in `domain/policy/scaling.py`) in `ScalePlan.stalled`. They stop counting as capacity or against `max_runners`. The reconciler fails each one (`RunnerFailed`, so stats count it), then retires it with `force=True`, which keeps its last log lines. The tick reports it as an error and counts it in `terminated`.
+
+### Notes for later
+
+- `BOOT_TIMEOUT` is a constant, not a setting. Boot is seconds; a setting can come if a slow image ever needs it.
+- A pool GitHub keeps refusing retries every tick, up to `max_launch_per_tick` registrations each time. There is no backoff.
