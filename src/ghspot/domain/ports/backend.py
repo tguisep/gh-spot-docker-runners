@@ -139,6 +139,11 @@ class ContainerStatus:
 #: reclaim them however long they sit unused.
 PROTECTED_IMAGE_LABEL = "io.ghspot.image=runner"
 
+#: Runner containers carry this label. The reconciler keeps a runner's last log lines when it
+#: retires the runner, so housekeeping leaves these containers to the reconciler: pruning an
+#: exited one first would lose that output.
+RUNNER_CONTAINER_LABEL = "io.ghspot.managed=true"
+
 
 @dataclass(frozen=True, slots=True)
 class PruneRequest:
@@ -180,10 +185,14 @@ class PruneReport:
     build_cache_bytes: int = 0
     reclaimed_bytes: int = 0
     errors: tuple[str, ...] = ()
+    records: int = 0
+    """Terminal runner records forgotten from the state database, with their kept logs."""
 
     @property
     def removed_anything(self) -> bool:
-        return bool(self.containers or self.images or self.volumes or self.reclaimed_bytes)
+        return bool(
+            self.containers or self.images or self.volumes or self.reclaimed_bytes or self.records
+        )
 
 
 class RunnerBackend(Protocol):

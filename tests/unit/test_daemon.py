@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
+
+import pytest
 
 from ghspot.application.commands.housekeeping import ReclaimHostSpace
 from ghspot.application.commands.retire import RetireRunner
 from ghspot.application.dto import TickReport
 from ghspot.application.reconciliation import CredentialGroup
 from ghspot.composition import Application
-from ghspot.daemon import Daemon
+from ghspot.daemon import Daemon, _serve
 from ghspot.domain.model.runner import RunnerId, RunnerState
 from ghspot.domain.ports.backend import PruneRequest
 from ghspot.infrastructure.config.settings import DaemonSettings, GitHubSettings, Settings
@@ -235,7 +238,7 @@ async def test_reloading_applies_the_new_pools_without_touching_runners(tmp_path
     # Directly, not through run(): a loop that finishes retires the fleet, which is the very
     # thing reload exists to avoid and would hide what this asserts.
     daemon.request_reload()
-    daemon._reload()
+    await daemon._reload()
 
     assert daemon.reloads == 1
     assert [pool.spec.name for pool in daemon._application.settings.pools] == ["rebuilt"]
@@ -251,7 +254,98 @@ async def test_a_configuration_that_no_longer_parses_is_refused_not_fatal(
     daemon = build_daemon(StubReconciler(), source=config)
 
     daemon.request_reload()
-    daemon._reload()
+    await daemon._reload()
 
     assert daemon.reloads == 0
     assert daemon._application.settings.pools == ()
+
+
+# ---------------------------------------------------------------- what must not end it
+
+
+class _Housekeeping:
+    """Stands in for ReclaimHostSpace: always due, and does whatever the test says."""
+
+    def __init__(self, action: object) -> None:
+        self.action = action
+        self.calls = 0
+        self.due = True
+
+    async def __call__(self) -> object:
+        self.calls += 1
+        return await self.action()  # type: ignore[operator]
+
+
+async def test_a_housekeeping_run_that_raises_does_not_end_the_daemon() -> None:
+    """docker-py lets a dropped socket or a 60-second timeout through as a raw `requests`
+    error. Housekeeping is a courtesy to the host; it must never cost the fleet."""
+    reconciler = StubReconciler()
+    daemon = build_daemon(reconciler)
+
+    async def blow_up() -> None:
+        raise ConnectionError("Read timed out. (read timeout=60)")
+
+    housekeeping = _Housekeeping(blow_up)
+    daemon._application.housekeeping = housekeeping  # type: ignore[assignment]
+
+    await daemon.run(max_ticks=3)
+
+    assert reconciler.calls == 3
+    assert housekeeping.calls >= 1
+
+
+async def test_a_slow_prune_does_not_hold_up_the_ticks() -> None:
+    """A prune on a large host can run for minutes. The ticks keep coming meanwhile, and a
+    second run is not started over the first."""
+    reconciler = StubReconciler()
+    daemon = build_daemon(reconciler)
+    released = asyncio.Event()
+
+    async def take_forever() -> None:
+        await released.wait()
+
+    housekeeping = _Housekeeping(take_forever)
+    daemon._application.housekeeping = housekeeping  # type: ignore[assignment]
+
+    await asyncio.wait_for(daemon.run(max_ticks=5), timeout=5)
+
+    assert reconciler.calls == 5
+    assert housekeeping.calls == 1
+
+
+async def test_a_crash_out_of_the_loop_still_retires_the_fleet() -> None:
+    """The host is the master however the loop ends. A crash that skipped the shutdown would
+    leave runners taking jobs with nothing enforcing their timeouts."""
+    reconciler = StubReconciler()
+    daemon = build_daemon(reconciler)
+    repository = _fake_repository(daemon)
+    await repository.save(make_runner("r1", state=RunnerState.IDLE))
+
+    def crash(report: TickReport) -> None:
+        raise RuntimeError("something nobody planned for")
+
+    daemon._on_tick = crash
+
+    with pytest.raises(RuntimeError):
+        await daemon.run(max_ticks=3)
+
+    assert repository.saved[RunnerId("r1")].state is RunnerState.RETIRED
+
+
+async def test_an_api_port_already_in_use_does_not_end_the_daemon() -> None:
+    """uvicorn answers a busy port with `sys.exit(3)`, which inside a task ends
+    `asyncio.run` and leaves every runner behind. The API is a window; the loop goes on."""
+    import uvicorn
+
+    async def nothing(scope: object, receive: object, send: object) -> None:
+        return None
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        server = uvicorn.Server(
+            uvicorn.Config(nothing, host="127.0.0.1", port=port, log_config=None, lifespan="off")
+        )
+
+        await asyncio.wait_for(_serve(server, f"127.0.0.1:{port}"), timeout=5)  # must not raise
