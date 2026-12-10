@@ -88,7 +88,12 @@ class DockerRunnerBackend:
 
         def run() -> list[ContainerStatus]:
             try:
-                containers = self._client.containers.list(all=True, filters=filters)
+                # Docker lists, then inspects each container. One removed in between
+                # (a retirement, a stop from the API, housekeeping) is skipped rather than
+                # failing the whole listing, and with it the tick.
+                containers = self._client.containers.list(
+                    all=True, filters=filters, ignore_removed=True
+                )
             except (APIError, DockerException) as error:
                 raise BackendError(f"could not list containers: {error}") from error
             return [_to_status(container) for container in containers]
