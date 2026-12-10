@@ -532,6 +532,9 @@ class GitHubClient:
                     retry_after_seconds=float(retry_after) if retry_after else None,
                 )
             if status == 401:
+                self._auth.forget(
+                    response.request.headers.get("Authorization", "").removeprefix("Bearer ")
+                )
                 return ForgeTokenRejectedError(f"{where}: the token was rejected ({detail})")
             return ForgePermissionError(
                 f"{where}: forbidden ({detail}). The token likely lacks "
