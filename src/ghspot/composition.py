@@ -181,6 +181,7 @@ def build(settings: Settings, *, backend: DockerRunnerBackend | None = None) -> 
     housekeeping = ReclaimHostSpace(
         backend=container_backend,
         clock=clock,
+        runners=runners,
         every=keep.every,
         enabled=keep.enabled,
         request=PruneRequest(

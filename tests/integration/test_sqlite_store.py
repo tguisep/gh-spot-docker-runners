@@ -142,8 +142,24 @@ async def test_pruning_keeps_recent_history_and_never_touches_live_runners(
     removed = await repository.prune(keep_last=3)
 
     assert removed == 7
-    assert len(await repository.list_for_pool("default")) == 4  # 3 kept + the live one
+    assert len(await repository.list_for_pool("default", include_terminal=True)) == 4
     assert await repository.get(RunnerId("live")) is not None
+
+
+async def test_a_pool_lists_its_live_runners_unless_asked_for_history(
+    repository: SqliteRunnerRepository,
+) -> None:
+    """Every tick reads this for every pool. Filtering history out in SQL keeps that read
+    the size of the fleet, not the size of everything the pool ever ran."""
+    await repository.save(make_runner("gone", state=RunnerState.RETIRED))
+    await repository.save(make_runner("broken", state=RunnerState.FAILED))
+    await repository.save(make_runner("live", state=RunnerState.IDLE))
+
+    live = await repository.list_for_pool("default")
+    everything = await repository.list_for_pool("default", include_terminal=True)
+
+    assert [str(r.id) for r in live] == ["live"]
+    assert {str(r.id) for r in everything} == {"gone", "broken", "live"}
 
 
 async def test_the_database_is_created_on_first_use(tmp_path: Path) -> None:
