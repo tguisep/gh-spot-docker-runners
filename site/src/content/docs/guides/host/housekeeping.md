@@ -41,6 +41,11 @@ Three rules keep this from eating something that matters:
 
 Set any age to `"never"` to disable that sweep, or `enabled = false` for all of it.
 
+Each run also forgets old runner records in the daemon's own database. It keeps the 500 most
+recent retired or failed runners, and their kept logs, for `ghspot runner list --all` and the
+dashboard. `housekeeping.done` reports how many it removed as `records`. This part runs even
+when every Docker sweep is set to `"never"`. Only `enabled = false` turns it off.
+
 ## What housekeeping does not guarantee
 
 Two things it deliberately will not do:

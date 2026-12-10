@@ -31,6 +31,9 @@ expose an endpoint without a tunnel. Polling is affordable because of one detail
 > Every GET carries the `ETag` from the previous call, and a `304 Not Modified` **does not
 > count against the rate limit.**
 
+The client keeps the 1,000 most recently used responses for this, so its memory stays flat
+however many workflow runs it has read.
+
 An idle repository is therefore nearly free to watch, even at a 15-second interval. Queued
 jobs are gathered from `in_progress` runs as well as `queued` ones — a matrix leg is queued
 after its run has already started, and would otherwise stay invisible.

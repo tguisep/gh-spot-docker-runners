@@ -1643,3 +1643,20 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-09 — the ETag cache and the runners table stop growing
+
+Two things grew for as long as the daemon or the install lived:
+
+- `GitHubClient._cache` kept every GET that returned an ETag, keyed by path and query. Each workflow run's jobs listing added a key. It is now an `OrderedDict` used as an LRU, capped at `_CACHE_ENTRIES` (1,000).
+- `SqliteRunnerRepository.prune()` had no production caller, so `runners` and the cascaded `runner_logs` (up to 256 KB each) only grew. `list_for_pool` read a pool's whole history on every tick and dropped terminal rows in Python.
+
+The fixes:
+
+- `RunnerRepository.list_for_pool` filters terminal runners in SQL unless `include_terminal=True`. `prune` is on the port now.
+- `ReclaimHostSpace` takes the repository and prunes to `KEEP_RUNNER_RECORDS` (500) on each run, after the Docker sweeps. It runs even when every Docker sweep is `"never"`; `enabled = false` still turns everything off. The count is `PruneReport.records`, logged as `records` on `housekeeping.done`.
+
+### Notes for later
+
+- No `(pool, state)` index. `runners_by_pool` already serves the query, and pruning bounds what it scans.
+- The `events` table is still never pruned, on purpose: `ghspot stats` reads it.
