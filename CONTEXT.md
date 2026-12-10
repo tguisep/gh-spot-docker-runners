@@ -1706,7 +1706,7 @@ The fixes:
 
 - The backend connects on first use, and again on each call until Docker answers. A tick while Docker is down fails with `BackendError` and the next one tries again. `host_load` and `usage` still never raise.
 - `ghspot daemon` exits 78 (`EX_CONFIG`) when the configuration does not load or wiring fails. Wiring makes no network call, so anything it raises is configuration. Other failures keep exit 1.
-- The unit sets `RestartPreventExitStatus=78` and uses `Wants=docker.service` instead of `Requires=`. The `.deb` ships `deploy/ghspot.service` and the Ansible role installs the `.deb`, so all three install paths get the change. Molecule asserts it.
+- The unit sets `RestartPreventExitStatus=78` and uses `Wants=docker.service` instead of `Requires=`. The `.deb` ships `deploy/ghspot.service` and the Ansible role installs the `.deb`, so all three install paths get the change. `packaging/deb/verify.sh` asserts it on the built package. Molecule cannot: it installs the last release.
 
 ### Notes for later
 
