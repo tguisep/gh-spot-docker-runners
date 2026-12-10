@@ -397,15 +397,18 @@ def test_a_busy_runner_is_named_rather_than_silently_skipped(
 
 
 class _Fleet:
-    """Enough of an Application for `stop_every_runner`: a repository, retire, and aclose."""
+    """Enough of an Application for `stop_every_runner`: a repository, retire_many, aclose."""
 
     def __init__(self, runners: list[object]) -> None:
         self.runners = _Repository(runners)
         self.retired: list[tuple[str, bool]] = []
         self.closed = False
 
-    async def retire(self, runner: object, reason: str, *, force: bool = False) -> None:
-        self.retired.append((runner.name, force))  # type: ignore[attr-defined]
+    async def retire_many(
+        self, runners: list[object], reason: str, *, force: bool = False
+    ) -> list[BaseException]:
+        self.retired.extend((runner.name, force) for runner in runners)  # type: ignore[attr-defined]
+        return []
 
     async def aclose(self) -> None:
         self.closed = True

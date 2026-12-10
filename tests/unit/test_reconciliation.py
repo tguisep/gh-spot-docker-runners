@@ -250,7 +250,59 @@ async def test_a_container_removed_behind_our_back_is_repaired(harness: Harness)
     assert harness.forge.deleted == [runner.github_runner_id]
 
 
+async def test_a_runner_reported_idle_after_its_job_stays_busy(harness: Harness) -> None:
+    """A just-in-time runner that finished its job shows online and not busy for a few
+    seconds before it de-registers. BUSY to IDLE is refused, and that refusal used to abort
+    the whole pool's tick — no launch, no reap, no overrun kill."""
+    runner = await harness.provision(harness.spec, TEMPLATE)
+    assert runner.github_runner_id is not None
+    harness.forge.bring_online(runner.github_runner_id, busy=True)
+    await harness.service.tick()
+
+    harness.forge.bring_online(runner.github_runner_id, busy=False)
+    report = await harness.service.tick()
+
+    assert report.errors == []
+    assert harness.runner_states()[str(runner.id)] is RunnerState.BUSY
+
+
+async def test_the_rest_of_the_pool_is_reconciled_past_a_finishing_runner() -> None:
+    """The aborted tick took the pool's launches with it, so a queued job waited too."""
+    harness = build(make_spec(max_runners=4))
+    runner = await harness.provision(harness.spec, TEMPLATE)
+    assert runner.github_runner_id is not None
+    harness.forge.bring_online(runner.github_runner_id, busy=True)
+    await harness.service.tick()
+    harness.forge.bring_online(runner.github_runner_id, busy=False)
+    harness.forge.queued[REPO] = [make_job(1)]
+
+    report = await harness.service.tick()
+
+    assert report.launched == 1
+
+
 # ---------------------------------------------------------------- crash recovery
+
+
+async def test_a_record_left_registered_with_a_running_container_is_caught_up(
+    harness: Harness,
+) -> None:
+    """The daemon died after starting the container and before recording it. The record
+    says REGISTERED, which can move to neither IDLE nor BUSY, so every tick of the pool failed
+    until the runner left on its own."""
+    runner = await harness.provision(harness.spec, TEMPLATE)
+    assert runner.github_runner_id is not None and runner.container_id is not None
+    stale = await harness.repository.get(runner.id)
+    assert stale is not None
+    stale.state = RunnerState.REGISTERED
+    await harness.repository.save(stale)
+    harness.forge.bring_online(runner.github_runner_id)
+
+    report = await harness.service.tick()
+
+    assert report.errors == []
+    assert report.repaired == 1
+    assert harness.runner_states()[str(runner.id)] is RunnerState.IDLE
 
 
 async def test_a_registration_left_by_a_failed_start_is_reaped(harness: Harness) -> None:
@@ -387,6 +439,25 @@ async def test_a_hung_job_is_killed(harness: Harness) -> None:
 
     assert report.terminated == 1
     assert runner.container_id in harness_.backend.killed
+
+
+async def test_lowering_max_runners_on_reload_reaps_the_idle_surplus() -> None:
+    """Rebuilding the pool refused runners beyond the new ceiling, so every tick of the pool
+    failed and nothing — idle timeout included — ever brought it back under."""
+    harness = build(make_spec(min_idle=4, max_runners=4))
+    await harness.service.tick()
+    for github_runner_id in list(harness.forge.runners):
+        harness.forge.bring_online(github_runner_id)
+    await harness.service.tick()
+
+    harness.service.replace_pools(
+        [PoolConfiguration(spec=make_spec(min_idle=1, max_runners=2), template=TEMPLATE)]
+    )
+    report = await harness.service.tick()
+
+    assert report.errors == []
+    assert report.retired == 2
+    assert report.launched == 0
 
 
 # ---------------------------------------------------------------- resilience
@@ -706,6 +777,34 @@ async def test_our_own_stray_is_still_reaped() -> None:
     await harness.service.tick()
 
     assert harness.forge.deleted == [900]
+
+
+@pytest.mark.anyio
+async def test_pools_sharing_a_repository_leave_each_other_s_booting_runners_alone() -> None:
+    """The sweep used to check a listing against one pool's records. Two pools on one
+    repository share one runner list, so pool B saw pool A's runner as a stray and deleted its
+    registration while it booted — the one moment a runner of ours is always offline."""
+    harness = build(make_spec(name="small", min_idle=1), make_spec(name="large"))
+
+    await harness.service.tick()
+    assert len(harness.backend.created) == 1
+    await harness.service.tick()
+
+    assert harness.forge.deleted == []
+
+
+@pytest.mark.anyio
+async def test_a_stray_on_a_shared_repository_is_deleted_once() -> None:
+    """Sweeping per target rather than per pool must still sweep — and only once."""
+    harness = build(make_spec(name="small"), make_spec(name="large"), host="box-a")
+    harness.forge.runners[900] = ForgeRunner(
+        id=900, name="ghspot-box-a-small-deadbeef", status="offline", busy=False, labels=LABELS
+    )
+
+    report = await harness.service.tick()
+
+    assert harness.forge.deleted == [900]
+    assert report.repaired == 1
 
 
 @pytest.mark.anyio

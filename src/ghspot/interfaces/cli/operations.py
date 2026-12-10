@@ -5,8 +5,6 @@ Each resolves a reference to a runner, then calls one use case. Nothing is decid
 
 from __future__ import annotations
 
-import asyncio
-
 from ghspot.application.queries.jobs import FindJobForRunner
 from ghspot.application.queries.resolve import ResolveRunner
 from ghspot.composition import build
@@ -103,12 +101,11 @@ async def stop_every_runner(
         refused = [r.name for r in runners if r.state in busy and not force]
         doomed = [r for r in runners if r.state not in busy or force]
 
-        await asyncio.gather(
-            *(
-                application.retire(runner, reason="stopped by the operator", force=force)
-                for runner in doomed
-            )
+        failed = await application.retire_many(
+            doomed, reason="stopped by the operator", force=force
         )
+        if failed:
+            raise failed[0]
 
         # What the next tick will put back. min_idle is a floor the daemon maintains, so
         # emptying a pool that asks for one warm runner lasts exactly one poll interval.
