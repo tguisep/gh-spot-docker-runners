@@ -226,6 +226,17 @@ class RunnerPool:
             raise PoolAtCapacityError(self.spec.name, self.spec.max_runners)
         self._runners[runner.id] = runner
 
+    def include(self, runner: Runner) -> None:
+        """Add a runner that already exists, whether or not the pool has room for it.
+
+        `admit` guards a decision; this records a fact. Rebuilding a pool from what Docker and
+        GitHub report can find more runners than `max_runners` allows — after a reload lowered
+        it, or a restart with a smaller value — and refusing to count them does not make them
+        go away. It only stops the loop that would retire them. The plan sees the surplus as
+        zero headroom and reaps idle runners above the ceiling.
+        """
+        self._runners[runner.id] = runner
+
     def discard(self, runner_id: RunnerId) -> None:
         """Forget a runner, whether or not it was known."""
         self._runners.pop(runner_id, None)

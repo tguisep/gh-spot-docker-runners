@@ -36,7 +36,20 @@ class RunnerRepository(Protocol):
         """
         ...
 
-    async def list_for_pool(self, pool: str) -> Sequence[Runner]: ...
+    async def list_for_pool(self, pool: str, *, include_terminal: bool = False) -> Sequence[Runner]:
+        """One pool's runners, active ones only unless ``include_terminal``.
+
+        Active by default because every tick reads this for every pool, and a pool's history
+        only grows.
+        """
+        ...
+
+    async def prune(self, keep_last: int = 500) -> int:
+        """Forget the oldest terminal runners, keeping the ``keep_last`` most recent.
+
+        Returns how many were removed.
+        """
+        ...
 
     async def delete(self, runner_id: RunnerId) -> None:
         """Forget a runner entirely. Quiet if unknown."""

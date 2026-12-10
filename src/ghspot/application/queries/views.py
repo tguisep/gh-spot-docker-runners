@@ -55,7 +55,7 @@ class ListRunners:
         with_usage: bool = False,
     ) -> list[RunnerView]:
         if pool is not None:
-            found = await self._runners.list_for_pool(pool)
+            found = await self._runners.list_for_pool(pool, include_terminal=include_terminal)
         elif include_terminal:
             found = await self._runners.list_all()
         else:

@@ -19,6 +19,22 @@ the problem; the daemon keeps running the configuration it already had.
 the dashboard shows a banner. `ghspot doctor` cannot tell you this: it reads the file itself,
 so it always reports on disk rather than on what the daemon is running.
 
+## The unit failed and does not restart
+
+```bash
+systemctl status ghspot    # look for status=78/CONFIG
+journalctl -u ghspot -n 20
+```
+
+Exit code 78 means the configuration or a credential is wrong. The unit lists it in
+`RestartPreventExitStatus`, because a restart cannot fix it. The last lines of the journal name
+the problem. Fix it, then `sudo systemctl start ghspot`.
+
+Docker being down is not a reason to exit. The daemon starts without it, logs `tick.error`
+with `could not reach the Docker daemon` on each tick, and carries on once Docker answers.
+Stopping Docker does not stop ghspot either, because the unit wants Docker but does not
+require it.
+
 ## `/ui` returns 404 but the API answers
 
 The dashboard is not in the package. `ls /usr/share/ghspot/web` — if missing, it was built

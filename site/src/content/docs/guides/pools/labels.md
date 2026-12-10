@@ -83,6 +83,8 @@ registrations matches on `ghspot-{host}-` and so reaps only its own. Without it,
 saw every other daemon's runners as strays: A deletes B's registration, B re-registers, and the
 two fight for as long as both are up.
 
+On one host the sweep checks the registrations of every pool, not one pool's. Several pools can watch the same repository, and they share its runner list.
+
 :::note[Upgrading a fleet that was already running]
 Runners registered before this carry `ghspot-{pool}-{id}` and no longer match any host's
 prefix, so nothing reaps them. They are offline registrations on GitHub and harmless; delete

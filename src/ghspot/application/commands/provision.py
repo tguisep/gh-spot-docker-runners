@@ -82,12 +82,19 @@ class ProvisionRunner:
         # names a runner that exists nowhere else — harmless, and reaped as a stale pending.
         await self._runners.save(runner)
 
-        registration = await self._forge.create_jit_registration(
-            target=spec.target,
-            name=runner.name,
-            labels=spec.labels,
-            runner_group=spec.runner_group,
-        )
+        try:
+            registration = await self._forge.create_jit_registration(
+                target=spec.target,
+                name=runner.name,
+                labels=spec.labels,
+                runner_group=spec.runner_group,
+            )
+        except Exception as error:
+            # Failed, not left PENDING. A pending record holds a slot for five minutes, so a
+            # pool GitHub keeps refusing (a wrong runner group, a missing permission) would
+            # fill its headroom and the host's with runners that do not exist.
+            await self._abandon(runner, reason=f"registration failed: {error}")
+            raise
         runner.register(registration.github_runner_id, at=self._clock.now())
         # Persisted *before* the container exists. This is the crash-critical window: GitHub
         # now lists a runner with no container behind it. The record is what lets the next

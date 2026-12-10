@@ -11,10 +11,11 @@ from datetime import timedelta
 import pytest
 
 from ghspot.domain.model.labels import LabelSet
+from ghspot.domain.model.pool import ProcessManager, RunnerPool
 from ghspot.domain.model.runner import RunnerState
 from ghspot.domain.model.target import RepositoryTarget
 from ghspot.domain.policy.scaling import plan_scaling
-from tests.unit.conftest import T0, at, make_job, make_pool, make_runner
+from tests.unit.conftest import T0, at, make_job, make_pool, make_runner, make_spec
 
 # ---------------------------------------------------------------- scaling up
 
@@ -193,6 +194,31 @@ def test_a_terminated_runner_frees_its_slot_immediately() -> None:
     assert plan.launch == 1
 
 
+def test_a_runner_that_never_comes_online_stops_covering_the_queue() -> None:
+    """Booting takes seconds. A runner still starting after BOOT_TIMEOUT never connects, and
+    counting it as capacity would leave the job it seemed to cover waiting forever."""
+    pool = make_pool(
+        make_runner("stuck", state=RunnerState.STARTING, since=T0),
+        make_runner("booting", state=RunnerState.STARTING, since=at(minutes=5, seconds=30)),
+        max_runners=2,
+    )
+
+    plan = plan_scaling(pool, [make_job(1), make_job(2)], at(minutes=6))
+
+    assert plan.stalled == ("stuck",)
+    assert plan.launch == 1, "the stuck runner's slot and its job go to a new runner"
+    assert any("booting" in reason for reason in plan.reasons)
+
+
+def test_a_runner_within_its_boot_time_is_left_alone() -> None:
+    pool = make_pool(make_runner("booting", state=RunnerState.STARTING, since=T0))
+
+    plan = plan_scaling(pool, [make_job(1)], at(minutes=4))
+
+    assert plan.stalled == ()
+    assert plan.launch == 0
+
+
 # ---------------------------------------------------------------- plan shape
 
 
@@ -242,3 +268,36 @@ def test_a_protected_pool_still_scales_for_the_work_it_is_for() -> None:
     ]
 
     assert plan_scaling(protected, gpu_work, T0).launch == 2
+
+
+# ---------------------------------------------------------------- above the ceiling
+
+
+def _over_the_ceiling(**spec: object) -> RunnerPool:
+    """Four runners idle for under the timeout, in a pool a reload has capped at two."""
+    pool = RunnerPool(spec=make_spec(max_runners=2, **spec))
+    for n, minutes in enumerate((40, 41, 42, 43)):
+        pool.include(make_runner(f"i{n}", state=RunnerState.IDLE, since=at(minutes=minutes)))
+    return pool
+
+
+def test_the_idle_surplus_above_max_runners_is_retired_newest_first() -> None:
+    plan = plan_scaling(_over_the_ceiling(min_idle=0), [], at(minutes=45))
+
+    assert set(plan.retire) == {"i2", "i3"}
+    assert plan.launch == 0
+
+
+def test_a_static_pool_still_gives_back_what_its_ceiling_no_longer_allows() -> None:
+    """`static` never reaps idle runners, but a lowered ceiling is not idleness."""
+    plan = plan_scaling(_over_the_ceiling(pm=ProcessManager.STATIC), [], at(minutes=45))
+
+    assert len(plan.retire) == 2
+
+
+def test_nothing_above_the_ceiling_is_retired_while_work_is_queued() -> None:
+    """The surplus will take the queued jobs and leave; reaping it would only delay them."""
+    plan = plan_scaling(_over_the_ceiling(), [make_job(1)], at(minutes=45))
+
+    assert plan.retire == ()
+    assert plan.launch == 0

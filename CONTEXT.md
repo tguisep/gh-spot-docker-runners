@@ -1644,6 +1644,145 @@ version and finding the ceiling doesn't work.
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
 
+## 2026-12-09 — pools on one repository stop deleting each other's runners
+
+The stray sweep compared a target's runner list with one pool's records. Several pools can watch one repository, and its runner list holds all of their runners. Pool B saw pool A's runners as strays and deleted each registration while the runner booted, the one moment it is always offline. A's container then failed to connect and was replaced, and on a loaded host the replacement met the same end.
+
+The sweep now runs once per tick, after every pool is observed. It skips any registration known to a record this tick observed, or to an active record in the store, across all pools.
+
+### Notes for later
+
+- The runner list is now read once per credential and target per tick, not once per pool.
+- Records this tick retired still count as known. Otherwise the sweep deletes their registration a second time and reports it as a repair.
+
+## 2026-12-09 — observations no longer stop a pool
+
+A stability review found two ways a fact about the fleet aborted a pool's whole tick.
+
+**A finished runner looked idle.** A just-in-time runner that has finished its job shows online and not busy for a few seconds before it de-registers. `_settle` moved it from BUSY to IDLE, the state machine refused, and the error aborted the pool: no launch, no reap, no overrun kill. GitHub's report now applies only where the state machine allows it, and a BUSY runner stays BUSY until it is gone. A record left REGISTERED by a crash after its container started is caught up to STARTING first, and counted as a repair.
+
+**A pool above its ceiling.** `RunnerPool.admit` refuses a runner past `max_runners`, and `_observe` used it to rebuild the pool. After a reload lowered the ceiling, every tick of that pool failed, so idle timeouts never fired and the surplus never drained. Observation now uses `include`, which records what exists. The plan retires idle runners above `max_runners` when nothing is queued, newest first, in every `pm` mode.
+
+### Notes for later
+
+- `admit` still refuses past the ceiling. It guards a decision; `include` records a fact.
+- Surplus is not reaped while jobs are queued, the same rule as `idle_timeout`. No replacement starts while the pool is over its ceiling, so busy runners leave after their job and the pool converges.
+
+## 2026-12-09 — one change to the fleet at a time
+
+`POST /reconcile` called the reconciler directly while the loop could be in its own tick. Both saw the same headroom and both launched: a test with `max_runners = 2` got four containers. A stop from the API could also save a stale copy of a runner over a newer state.
+
+`Application` now serializes everything that changes the fleet: ticks, retirements from the API and the CLI, reloads, and shutdown. They take turns on one lock. `retire` reads the record again once it holds the lock, and skips a runner a tick already retired. `retire_fleet` marks the application as stopping in the same turn, so a tick requested during shutdown does nothing.
+
+### Notes for later
+
+- Several retirements share one turn (`retire_many`, `retire_fleet`), so a fleet still stops concurrently within `TimeoutStopSec`.
+- The lock is per process. `ghspot runner stop` runs in its own process and can still race the daemon. Retirement is idempotent, so the next tick repairs the record.
+- The shutdown log line is now `daemon.retired`, written once the fleet is down, with the count.
+
+## 2026-12-09 — housekeeping and the API can no longer stop the daemon
+
+Two failures ended the daemon and left its runners behind.
+
+- Housekeeping ran outside the guard that protects a tick. docker-py lets a dropped socket or a call past its 60-second timeout through as a raw `requests` exception, which no `except` caught. A prune on a large host can take longer than 60 seconds.
+- uvicorn answers a port already in use with `sys.exit(3)`. Inside the API task, that `SystemExit` ended `asyncio.run`.
+
+The fixes:
+
+- The Docker adapter catches `OSError` along with docker-py's own errors, and raises `BackendError`. `requests` exceptions subclass `OSError`.
+- Prune runs on its own Docker client with a 15-minute timeout. The calls a tick makes keep the 60-second default.
+- Housekeeping runs as a background task, guarded, one run at a time. A failure logs `housekeeping.failed`.
+- The API task catches `SystemExit` and `OSError`, logs `api.failed`, and the loop goes on.
+- `Daemon.run` retires the fleet in a `finally`, so a crash out of the loop still takes the runners down.
+
+### Notes for later
+
+- Shutdown stops waiting for a housekeeping run in progress. The prune thread cannot be interrupted, so the process can stay up until Docker answers. The fleet is already retired by then.
+- `ghspot daemon --once` no longer waits for housekeeping to finish.
+
+## 2026-12-09 — the daemon starts without Docker
+
+`DockerRunnerBackend` connected at construction, and docker-py asks the Engine for its API version when a client is made. Docker not ready at boot meant exit 1. With `RestartSec=10s` and `StartLimitBurst=5` per 300 seconds, about 50 seconds without Docker left the unit failed until someone restarted it. `Requires=docker.service` added a second trap: `systemctl stop docker` stopped ghspot, and starting Docker again did not start it.
+
+- The backend connects on first use, and again on each call until Docker answers. A tick while Docker is down fails with `BackendError` and the next one tries again. `host_load` and `usage` still never raise.
+- `ghspot daemon` exits 78 (`EX_CONFIG`) when the configuration does not load or wiring fails. Wiring makes no network call, so anything it raises is configuration. Other failures keep exit 1.
+- The unit sets `RestartPreventExitStatus=78` and uses `Wants=docker.service` instead of `Requires=`. The `.deb` ships `deploy/ghspot.service` and the Ansible role installs the `.deb`, so all three install paths get the change. `packaging/deb/verify.sh` asserts it on the built package. Molecule cannot: it installs the last release.
+
+### Notes for later
+
+- Only `ghspot daemon` exits 78. Every other command still exits 2 on a configuration error.
+- `StartLimitBurst` stays, for crashes that are neither configuration nor Docker.
+
+## 2026-12-09 — a container removed mid-listing no longer fails the tick
+
+docker-py's `containers.list` lists, then inspects each container. With `ignore_removed` at its default of `False`, a container removed between the two calls raised `NotFound`, the backend raised `BackendError`, and the tick did nothing ("container backend unreachable"). Removals are routine here: retirements, API stops, housekeeping. `list_owned` now passes `ignore_removed=True`. The test drives docker-py's real `ContainerCollection` over a fake low-level API.
+
+## 2026-12-09 — launches that fail say so, and stuck runners are replaced
+
+Two ways a pool could stop serving jobs without a word:
+
+- `_launch` discarded every exception from provisioning. Provisioning saves the record as PENDING before it asks GitHub for a JIT config, and left it PENDING when GitHub refused. PENDING holds a slot for `REGISTRATION_GRACE` (5 minutes), so a pool with a wrong runner group filled its own headroom and the host's with runners that did not exist, and the report said `launched=0` with no error.
+- STARTING had no timeout and counted as available. A runner that never connected covered a queued job forever.
+
+The fixes:
+
+- Provisioning fails the record when registration raises, through the same `_abandon` path a failed container already used. `_launch` returns one error line per distinct failure, with a count, into the tick's `errors`.
+- `plan_scaling` puts STARTING runners older than `BOOT_TIMEOUT` (5 minutes, in `domain/policy/scaling.py`) in `ScalePlan.stalled`. They stop counting as capacity or against `max_runners`. The reconciler fails each one (`RunnerFailed`, so stats count it), then retires it with `force=True`, which keeps its last log lines. The tick reports it as an error and counts it in `terminated`.
+
+### Notes for later
+
+- `BOOT_TIMEOUT` is a constant, not a setting. Boot is seconds; a setting can come if a slow image ever needs it.
+- A pool GitHub keeps refusing retries every tick, up to `max_launch_per_tick` registrations each time. There is no backoff.
+
+## 2026-12-09 — the ETag cache and the runners table stop growing
+
+Two things grew for as long as the daemon or the install lived:
+
+- `GitHubClient._cache` kept every GET that returned an ETag, keyed by path and query. Each workflow run's jobs listing added a key. It is now an `OrderedDict` used as an LRU, capped at `_CACHE_ENTRIES` (1,000).
+- `SqliteRunnerRepository.prune()` had no production caller, so `runners` and the cascaded `runner_logs` (up to 256 KB each) only grew. `list_for_pool` read a pool's whole history on every tick and dropped terminal rows in Python.
+
+The fixes:
+
+- `RunnerRepository.list_for_pool` filters terminal runners in SQL unless `include_terminal=True`. `prune` is on the port now.
+- `ReclaimHostSpace` takes the repository and prunes to `KEEP_RUNNER_RECORDS` (500) on each run, after the Docker sweeps. It runs even when every Docker sweep is `"never"`; `enabled = false` still turns everything off. The count is `PruneReport.records`, logged as `records` on `housekeeping.done`.
+
+### Notes for later
+
+- No `(pool, state)` index. `runners_by_pool` already serves the query, and pruning bounds what it scans.
+- The `events` table is still never pruned, on purpose: `ghspot stats` reads it.
+
+## 2026-12-09 — a spent GitHub budget pauses the client
+
+Per repository and per tick, the daemon reads two run listings and one jobs listing per queued or in-progress run. Jobs of running workflows change often, so those rarely get a 304. A busy fleet could spend a token's 5,000 requests an hour. Once spent, every request was still sent and refused until the reset, which only invites a secondary limit.
+
+`GitHubClient` now tracks the budget from every answer:
+
+- A rate-limited answer (403 or 401 with `X-RateLimit-Remaining: 0` or `Retry-After`, or 429), or a successful one with `Remaining: 0`, pauses the client. The pause lasts until `Retry-After`, else `X-RateLimit-Reset`, else one minute. During the pause, `_request` and `job_logs` raise `ForgeRateLimitedError` ("not sent") without sending. The pause is per client, so per credential, which matches GitHub's per-token budget.
+- Below 10% of `X-RateLimit-Limit`, it logs `github.budget_low` once per window. The pause logs `github.rate_limited` with its end.
+
+The client logs through `get_logger` directly. It is the first adapter to do so, because the budget belongs to the client and no caller sees every answer.
+
+### Notes for later
+
+- Not done: refetching an in-progress run's jobs only when the run's `updated_at` changes. It is unclear whether a job changing state always moves its run's `updated_at`. If it does not, a matrix leg queued inside a running workflow would go unseen, which is worse than the cost.
+- Not done: stretching the poll interval as the budget runs low. The warning says so instead, and the pause bounds the damage.
+
+## 2026-12-10 — container prune leaves runner containers to the reconciler
+
+Housekeeping's container prune had only an `until` filter. An exited runner container older than `containers_older_than` could be pruned before the reconciler retired it, and its output went with it: `ghspot runner logs` then had nothing to show for that runner. The prune now also filters `label!=io.ghspot.managed=true`, the label every runner container carries. The reconciler already removes runner containers itself, so nothing is left behind. The label is restated in `domain/ports/backend.py` as `RUNNER_CONTAINER_LABEL`, because the adapter cannot import the application's bookkeeping. A test checks that the two agree.
+
+## 2026-12-10 — SQLite connections are closed after each operation
+
+The store opens one connection per operation, and used `with connection` to scope it. That commits or rolls back, but it does not close the connection: each one stayed open, with its file descriptors and WAL handle, until the garbage collector found it. Under the test suite that showed up as hidden `ResourceWarning: unclosed database`. `SqliteStore.session()` now closes the connection too (`contextlib.closing` around the transaction), and `prepare()` and every repository call go through it.
+
+The pytest configuration now turns `ResourceWarning`, and the unraisable-exception warning that carries one out of a finalizer, into errors. The suite had no other leaks, so this costs nothing today and stops the next one from going unnoticed.
+
+## 2026-12-10 — a rejected App installation token is dropped
+
+`GitHubAppTokenProvider` cached the installation token until five minutes before its expiry. A token can die before that: it is revoked, or the installation is suspended and reinstated. After a 401 the provider kept handing out the same dead token for up to an hour, and every request on that credential failed.
+
+`TokenProvider` gained `forget(token)`. On a 401 that is not a rate limit, the client passes it the token the rejected request carried. The App provider drops its cached token only if it is that one: a 401 from a request sent before the last refresh must not throw away the fresh token. The next request mints a new one. The static provider ignores it, since a personal access token has no replacement to fetch. The failing request is not retried: it fails as before, and the next one uses the new token.
+
 ## 2026-12-10 — Docker, usage sampling and SQLite each get their own threads
 
 Every Docker and SQLite call went through `asyncio.to_thread`, so all of them shared the loop's default pool of `min(32, cores + 4)` threads. A `docker stats` sample takes one to two seconds (measured: the Engine waits for a second reading to compute CPU; the docstring claimed about a hundred milliseconds). The dashboard's runners page asks for usage of every running container every 5 seconds. On a four-core host, eight threads, a few open tabs kept the pool busy, and the reconciler's own Docker and SQLite calls queued behind them.
