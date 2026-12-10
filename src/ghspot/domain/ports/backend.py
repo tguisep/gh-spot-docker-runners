@@ -185,10 +185,14 @@ class PruneReport:
     build_cache_bytes: int = 0
     reclaimed_bytes: int = 0
     errors: tuple[str, ...] = ()
+    records: int = 0
+    """Terminal runner records forgotten from the state database, with their kept logs."""
 
     @property
     def removed_anything(self) -> bool:
-        return bool(self.containers or self.images or self.volumes or self.reclaimed_bytes)
+        return bool(
+            self.containers or self.images or self.volumes or self.reclaimed_bytes or self.records
+        )
 
 
 class RunnerBackend(Protocol):

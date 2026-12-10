@@ -6,10 +6,12 @@ from datetime import timedelta
 
 import pytest
 
+from ghspot.application.commands import housekeeping as housekeeping_module
 from ghspot.application.commands.housekeeping import ReclaimHostSpace, parse_size
+from ghspot.domain.model.runner import RunnerState
 from ghspot.domain.ports.backend import PruneReport, PruneRequest
-from tests.fakes.adapters import FakeBackend, FakeClock
-from tests.unit.conftest import T0
+from tests.fakes.adapters import FakeBackend, FakeClock, InMemoryRunnerRepository
+from tests.unit.conftest import T0, at, make_runner
 
 EVERYTHING = PruneRequest(
     containers_older_than=timedelta(hours=1),
@@ -146,3 +148,58 @@ def test_a_report_knows_whether_it_did_anything() -> None:
     assert PruneReport(images=1).removed_anything
     assert PruneReport(reclaimed_bytes=5).removed_anything
     assert not PruneReport(errors=("boom",)).removed_anything
+
+
+# ---------------------------------------------------------------- the state database
+
+
+async def _history(repository: InMemoryRunnerRepository, retired: int) -> None:
+    for index in range(retired):
+        await repository.save(
+            make_runner(f"old{index}", state=RunnerState.RETIRED, since=at(minutes=index))
+        )
+    await repository.save(make_runner("live", state=RunnerState.IDLE))
+
+
+async def test_old_runner_records_are_forgotten_with_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing else prunes them. The table, and the logs kept beside it, would otherwise grow
+    for as long as the install lives."""
+    monkeypatch.setattr(housekeeping_module, "KEEP_RUNNER_RECORDS", 3)
+    repository = InMemoryRunnerRepository()
+    await _history(repository, retired=5)
+    reclaim = ReclaimHostSpace(
+        backend=FakeBackend(),
+        clock=FakeClock(T0),
+        every=timedelta(hours=1),
+        request=EVERYTHING,
+        runners=repository,
+    )
+
+    report = await reclaim()
+
+    assert report is not None
+    assert report.records == 2
+    assert set(repository.saved) == {"old2", "old3", "old4", "live"}
+
+
+async def test_records_are_pruned_even_when_docker_has_nothing_to_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(housekeeping_module, "KEEP_RUNNER_RECORDS", 0)
+    repository = InMemoryRunnerRepository()
+    await _history(repository, retired=2)
+    reclaim = ReclaimHostSpace(
+        backend=FakeBackend(),
+        clock=FakeClock(T0),
+        every=timedelta(hours=1),
+        request=PruneRequest(),
+        runners=repository,
+    )
+
+    report = await reclaim()
+
+    assert report is not None
+    assert report.records == 2
+    assert report.removed_anything

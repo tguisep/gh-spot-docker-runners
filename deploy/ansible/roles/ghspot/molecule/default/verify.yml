@@ -35,7 +35,7 @@
       failed_when: not ghspot_unit.stat.exists
 
     # `systemd-analyze verify` is not used here: it resolves dependencies, and the unit
-    # requires docker.service, which a container with only the Docker client does not have.
+    # wants docker.service, which a container with only the Docker client does not have.
     # It would fail for a reason that says nothing about the unit. Asking systemd what it
     # parsed proves the same thing without depending on the daemon being present.
     - name: Ask systemd what it parsed

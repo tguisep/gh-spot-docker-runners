@@ -12,6 +12,7 @@ description: "How many runners to keep, the demand signal, and where labels live
 3. Never exceed `max_runners`; never start more than `max_launch_per_tick` at once.
 4. Reap runners idle beyond `idle_timeout`, never below `min_idle`.
 5. Kill runners whose job overran `max_job_duration`.
+6. Fail and kill runners still `STARTING` five minutes after their container started.
 
 Two anti-flapping rules are worth naming because they are not obvious:
 
@@ -23,6 +24,12 @@ Two anti-flapping rules are worth naming because they are not obvious:
 Runners in `REGISTERED` and `STARTING` count as available capacity. Without that, a runner
 booting for job A would be ignored and a second container started for the same job.
 
+That stops after five minutes. Booting takes seconds, so a runner still `STARTING` by then
+will not connect: its config was rejected, its network is broken, or its registration is
+gone. It no longer counts as capacity. It is recorded as `FAILED`, its last log lines are
+kept, and its container is killed. The tick reports it as `tick.error`, and a new runner
+takes its place.
+
 ## Demand signal
 
 The daemon polls rather than receiving webhooks, because a home server behind NAT cannot
@@ -30,6 +37,9 @@ expose an endpoint without a tunnel. Polling is affordable because of one detail
 
 > Every GET carries the `ETag` from the previous call, and a `304 Not Modified` **does not
 > count against the rate limit.**
+
+The client keeps the 1,000 most recently used responses for this, so its memory stays flat
+however many workflow runs it has read.
 
 An idle repository is therefore nearly free to watch, even at a 15-second interval. Queued
 jobs are gathered from `in_progress` runs as well as `queued` ones — a matrix leg is queued
