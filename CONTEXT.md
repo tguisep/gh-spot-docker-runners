@@ -1643,3 +1643,11 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-10 — Docker, usage sampling and SQLite each get their own threads
+
+Every Docker and SQLite call went through `asyncio.to_thread`, so all of them shared the loop's default pool of `min(32, cores + 4)` threads. A `docker stats` sample takes one to two seconds (measured: the Engine waits for a second reading to compute CPU; the docstring claimed about a hundred milliseconds). The dashboard's runners page asks for usage of every running container every 5 seconds. On a four-core host, eight threads, a few open tabs kept the pool busy, and the reconciler's own Docker and SQLite calls queued behind them.
+
+`ghspot.infrastructure.workers` now holds three bounded pools: `DOCKER` (8 threads) for the reconciler's Docker calls, `DOCKER_USAGE` (4) for stats samples, and `SQLITE` (4). `Workers.run` copies the caller's context variables like `to_thread` does, so structlog's bound fields still reach log lines written on a worker thread. The pools are module-level: the four SQLite stores share one file and should share one pool.
+
+Usage samples are also shared. A sample started less than 3 seconds ago, finished or not, is reused, so tabs that ask at the same time cost one sample per container. Three seconds is under the dashboard's 5-second poll, so a single tab still gets a fresh reading each time. A caller that goes away does not cancel a shared sample (`asyncio.shield`). Samples from another event loop are dropped, since nothing on the current loop could await them.
