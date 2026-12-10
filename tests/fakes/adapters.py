@@ -90,8 +90,22 @@ class InMemoryRunnerRepository:
     async def list_all(self) -> Sequence[Runner]:
         return list(self.saved.values())
 
-    async def list_for_pool(self, pool: str) -> Sequence[Runner]:
-        return [runner for runner in self.saved.values() if runner.pool == pool]
+    async def list_for_pool(self, pool: str, *, include_terminal: bool = False) -> Sequence[Runner]:
+        return [
+            runner
+            for runner in self.saved.values()
+            if runner.pool == pool and (include_terminal or not runner.is_terminal)
+        ]
+
+    async def prune(self, keep_last: int = 500) -> int:
+        terminal = sorted(
+            (runner for runner in self.saved.values() if runner.is_terminal),
+            key=lambda runner: runner.state_changed_at or runner.created_at,
+            reverse=True,
+        )
+        for runner in terminal[keep_last:]:
+            del self.saved[runner.id]
+        return len(terminal[keep_last:])
 
     async def delete(self, runner_id: RunnerId) -> None:
         self.saved.pop(runner_id, None)

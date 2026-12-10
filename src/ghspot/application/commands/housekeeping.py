@@ -13,14 +13,21 @@ daemon, which is a different architecture.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from ghspot.domain.errors import GhSpotError
 from ghspot.domain.ports.backend import PruneReport, PruneRequest, RunnerBackend
+from ghspot.domain.ports.repository import RunnerRepository
 from ghspot.domain.ports.system import Clock
 
 _SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*$", re.IGNORECASE)
 _SCALE = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
+
+#: Retired and failed runners kept in the state database. Enough history to answer "why did
+#: that runner go" for days on a busy fleet; past it, every tick and every listing would read
+#: a table that only grows, along with up to 256 KB of kept log per runner.
+KEEP_RUNNER_RECORDS = 500
 
 
 def parse_size(value: str) -> int:
@@ -48,12 +55,14 @@ class ReclaimHostSpace:
         every: timedelta,
         request: PruneRequest,
         enabled: bool = True,
+        runners: RunnerRepository | None = None,
     ) -> None:
         self._backend = backend
         self._clock = clock
         self._every = every
         self._request = request
-        self._enabled = enabled and not request.is_noop
+        self._runners = runners
+        self._enabled = enabled and (runners is not None or not request.is_noop)
         self._last_run: datetime | None = None
 
     @property
@@ -76,6 +85,15 @@ class ReclaimHostSpace:
         self._last_run = self._clock.now()
 
         try:
-            return await self._backend.prune(self._request)
+            report = await self._backend.prune(self._request)
         except GhSpotError as error:
-            return PruneReport(errors=(str(error),))
+            report = PruneReport(errors=(str(error),))
+
+        if self._runners is None:
+            return report
+        try:
+            forgotten = await self._runners.prune(keep_last=KEEP_RUNNER_RECORDS)
+        except Exception as error:
+            # The database is the daemon's own; a failure here is worth a line, not a crash.
+            return replace(report, errors=(*report.errors, f"runner records: {error}"))
+        return replace(report, records=forgotten)

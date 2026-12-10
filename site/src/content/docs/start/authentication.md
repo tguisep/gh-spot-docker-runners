@@ -334,7 +334,7 @@ permission that registration does, so if it passes, registration will too.
 
 | What you see | What it means |
 |---|---|
-| `the token was rejected (Bad credentials)` | The token is invalid, expired, or revoked. Generate a new one — this is not a permissions problem |
+| `the token was rejected (Bad credentials)` | The token is invalid, expired, or revoked. Generate a new one — this is not a permissions problem. With an App, the daemon drops the rejected installation token and mints a new one on the next request, so a single occurrence clears itself |
 | `forbidden ... token likely lacks 'Administration: read & write'` | The credential is valid but under-permissioned. Set Administration to **Read and write** — or, for an `organization` pool, **Self-hosted runners: Read and write** under Organization permissions |
 | `not found, or the token cannot see it` | The repository is not in the token's selected repositories, or not in the App's installation. Also check the `owner/name` spelling |
 | `GitHub rejected the app assertion` | `app_id` does not match the private key, **or** the host clock is wrong. GitHub refuses a JWT dated in the future — check `timedatectl`. Confirm you used the numeric **App ID**, not the Client ID |

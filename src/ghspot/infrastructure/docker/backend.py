@@ -1,7 +1,9 @@
 """The Docker adapter.
 
-The Docker SDK is synchronous, so every call is pushed onto a worker thread. The port is
-async because the daemon is, not because Docker is.
+The Docker SDK is synchronous, so every call is pushed onto a worker thread: the reconciler's
+calls on one pool, usage sampling on another, so a burst of slow samples cannot hold up a tick
+(see :mod:`ghspot.infrastructure.workers`). The port is async because the daemon is, not
+because Docker is.
 
 A missing image is pulled in the background, never inside the call that found it missing:
 Docker's own ``containers.run`` pulls inline, and a large image would hold the whole tick.
@@ -30,6 +32,7 @@ from docker.types import DeviceRequest
 from ghspot.domain.errors import BackendError, ImageNotFoundError
 from ghspot.domain.ports.backend import (
     PROTECTED_IMAGE_LABEL,
+    RUNNER_CONTAINER_LABEL,
     ContainerSpec,
     ContainerStatus,
     ContainerUsage,
@@ -37,16 +40,36 @@ from ghspot.domain.ports.backend import (
     PruneReport,
     PruneRequest,
 )
+from ghspot.infrastructure.workers import DOCKER, DOCKER_USAGE
 from ghspot.paths import build_command
 
 DOCKER_SOCKET = "/var/run/docker.sock"
+
+# What a Docker call raises when it fails. docker-py wraps what the Engine answers in
+# `DockerException`, but a socket that drops or a call that runs past the client's timeout
+# reaches us as a raw `requests` exception. Those subclass `OSError`, which is how they are
+# caught here without depending on requests directly.
+_DOCKER_FAILURES = (APIError, DockerException, OSError)
+
+# Pruning images or the build cache on a busy host can take minutes, well past docker-py's
+# 60-second default. It runs on its own client so that long wait never applies to the calls
+# a tick makes.
+PRUNE_TIMEOUT_SECONDS = 900
+
+
+#: How long a usage sample is reused. The dashboard asks every five seconds, so one tab still
+#: gets a fresh sample each time, while tabs that ask within the same few seconds share one.
+USAGE_MAX_AGE_SECONDS = 3.0
 
 
 class DockerRunnerBackend:
     """A :class:`~ghspot.domain.ports.backend.RunnerBackend` backed by a Docker daemon."""
 
     def __init__(self, client: Any | None = None) -> None:
-        self._client = client or _connect()
+        self._connected: Any | None = client
+        self._connecting = threading.Lock()
+        # A client handed in (tests, mostly) is used for pruning too.
+        self._prune_client: Any | None = client
         # Disk utilisation is a rate, and /proc gives counters. The previous reading is what
         # turns one into the other, so the backend has to remember it between probes — the
         # only state on this adapter, and losing it costs one tick of one gauge.
@@ -54,6 +77,28 @@ class DockerRunnerBackend:
         # Images being pulled, or whose last pull failed, by reference.
         self._pulls: dict[str, _Pull] = {}
         self._pulls_lock = threading.Lock()
+        # Usage samples by container: when each was started, and the task taking it. Every
+        # open dashboard asks for every container, so callers inside the same window share one
+        # sample rather than each costing Docker a second or two.
+        self._samples: dict[str, tuple[float, asyncio.Task[ContainerUsage | None]]] = {}
+
+    @property
+    def _client(self) -> Any:
+        """The docker-py client, connected on first use and again until that succeeds.
+
+        Not at construction: docker-py asks the Engine for its API version when the client is
+        made, so connecting eagerly made Docker being down at boot fatal. The daemon would
+        exit, systemd would give up after five tries, and the fleet would stay down after
+        Docker came back. Connecting here turns that into a tick that fails and a next tick
+        that tries again. Called from executor threads, hence the lock.
+        """
+        client = self._connected
+        if client is None:
+            with self._connecting:
+                if self._connected is None:
+                    self._connected = _connect()
+                client = self._connected
+        return client
 
     async def create(self, spec: ContainerSpec) -> str:
         def run() -> str:
@@ -68,11 +113,11 @@ class DockerRunnerBackend:
                     "If it is not in a registry, build it with: "
                     f"{build_command(spec.image.rpartition(':')[2])}"
                 ) from error
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not start {spec.name!r}: {error}") from error
             return str(container.id)
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def stop(self, container_id: str, timeout_seconds: int = 30) -> None:
         await self._act(container_id, lambda c: c.stop(timeout=timeout_seconds), "stop")
@@ -89,22 +134,27 @@ class DockerRunnerBackend:
                 return _to_status(self._client.containers.get(container_id))
             except NotFound:
                 return None
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not inspect {container_id}: {error}") from error
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def list_owned(self, label_selector: Mapping[str, str]) -> Sequence[ContainerStatus]:
         filters = {"label": [f"{key}={value}" for key, value in label_selector.items()]}
 
         def run() -> list[ContainerStatus]:
             try:
-                containers = self._client.containers.list(all=True, filters=filters)
-            except (APIError, DockerException) as error:
+                # Docker lists, then inspects each container. One removed in between
+                # (a retirement, a stop from the API, housekeeping) is skipped rather than
+                # failing the whole listing, and with it the tick.
+                containers = self._client.containers.list(
+                    all=True, filters=filters, ignore_removed=True
+                )
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not list containers: {error}") from error
             return [_to_status(container) for container in containers]
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def host_load(self) -> HostLoad:
         """What the machine looks like right now.
@@ -124,7 +174,7 @@ class DockerRunnerBackend:
             containers: int | None = None
             try:
                 info = self._client.info()
-            except (APIError, DockerException):
+            except (*_DOCKER_FAILURES, BackendError):
                 info = {}
             if isinstance(info, dict):
                 cores = _positive(info.get("NCPU"))
@@ -146,7 +196,7 @@ class DockerRunnerBackend:
                 io_percent=self._io_percent(path),
             )
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     def _io_percent(self, root: str | None) -> float | None:
         """How busy Docker's disk has been since the last time this was asked.
@@ -183,9 +233,10 @@ class DockerRunnerBackend:
     async def usage(self, container_ids: Sequence[str]) -> Mapping[str, ContainerUsage]:
         """Sample CPU and memory for each container.
 
-        One `stats(stream=False)` call per container, run together on the executor: the
-        Engine answers each in a hundred milliseconds or so, and sampling a fleet serially
-        would make the whole listing feel broken.
+        One `stats(stream=False)` call per container, run together on their own pool. The
+        Engine takes one to two seconds per sample, since it waits for a second reading to
+        compute CPU; sampling a fleet serially would make the whole listing feel broken. A
+        sample started less than :data:`USAGE_MAX_AGE_SECONDS` ago, finished or not, is reused.
 
         A container that has gone between the listing and this call is skipped rather than
         raising: with ephemeral runners that is the expected case, not a fault.
@@ -196,12 +247,29 @@ class DockerRunnerBackend:
         def sample(container_id: str) -> ContainerUsage | None:
             try:
                 raw = self._client.containers.get(container_id).stats(stream=False)
-            except (NotFound, APIError, DockerException):
+            except (NotFound, *_DOCKER_FAILURES, BackendError):
                 return None
             return _usage_from_stats(container_id, raw)
 
-        async def one(container_id: str) -> ContainerUsage | None:
-            return await asyncio.to_thread(sample, container_id)
+        now = time.monotonic()
+        loop = asyncio.get_running_loop()
+        # Kept: samples still running, or recent enough to reuse. A sample from another event
+        # loop is dropped whatever its age; nothing could await it from this one.
+        self._samples = {
+            container_id: (started, task)
+            for container_id, (started, task) in self._samples.items()
+            if task.get_loop() is loop
+            and (now - started < USAGE_MAX_AGE_SECONDS or not task.done())
+        }
+
+        def one(container_id: str) -> asyncio.Future[ContainerUsage | None]:
+            held = self._samples.get(container_id)
+            if held is None:
+                task = asyncio.ensure_future(DOCKER_USAGE.run(sample, container_id))
+                held = self._samples[container_id] = (now, task)
+            # Shielded: a caller that goes away, such as a closed dashboard tab, must not
+            # cancel the sample the other callers are waiting on.
+            return asyncio.shield(held[1])
 
         sampled = await asyncio.gather(*(one(cid) for cid in container_ids))
         return {usage.container_id: usage for usage in sampled if usage is not None}
@@ -213,11 +281,11 @@ class DockerRunnerBackend:
                 raw = container.logs(tail=tail, stdout=True, stderr=True)
             except NotFound:
                 return ""
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not read logs for {container_id}: {error}") from error
             return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def image_exists(self, image: str) -> bool:
         def run() -> bool:
@@ -225,11 +293,11 @@ class DockerRunnerBackend:
                 self._client.images.get(image)
             except (ImageNotFound, NotFound):
                 return False
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not inspect the image {image!r}: {error}") from error
             return True
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def prune(self, request: PruneRequest) -> PruneReport:
         """Reclaim what jobs left behind.
@@ -242,6 +310,9 @@ class DockerRunnerBackend:
             return PruneReport()
 
         def run() -> PruneReport:
+            if self._prune_client is None:
+                self._prune_client = _connect(timeout=PRUNE_TIMEOUT_SECONDS)
+            client = self._prune_client
             containers = images = volumes = 0
             reclaimed = 0
             cache_bytes = 0
@@ -250,16 +321,20 @@ class DockerRunnerBackend:
             def attempt(what: str, action: Any) -> Any:
                 try:
                     return action()
-                except (APIError, DockerException) as error:
+                except _DOCKER_FAILURES as error:
                     errors.append(f"{what}: {error}")
                     return None
 
             if request.containers_older_than is not None:
-                # Stopped only — Docker's container prune never touches a running one.
+                # Stopped only — Docker's container prune never touches a running one. Runner
+                # containers are left to the reconciler, which keeps their output first.
                 result = attempt(
                     "containers",
-                    lambda: self._client.containers.prune(
-                        filters={"until": _duration(request.containers_older_than)}
+                    lambda: client.containers.prune(
+                        filters={
+                            "until": _duration(request.containers_older_than),
+                            "label!": RUNNER_CONTAINER_LABEL,
+                        }
                     ),
                 )
                 if result:
@@ -273,7 +348,7 @@ class DockerRunnerBackend:
                 label_key, _, label_value = PROTECTED_IMAGE_LABEL.partition("=")
                 result = attempt(
                     "images",
-                    lambda: self._client.images.prune(
+                    lambda: client.images.prune(
                         filters={
                             "until": _duration(request.images_older_than),
                             "dangling": False,
@@ -290,7 +365,7 @@ class DockerRunnerBackend:
                 # create, including any cache a pool is configured with.
                 result = attempt(
                     "volumes",
-                    lambda: self._client.volumes.prune(filters={"all": "false"}),
+                    lambda: client.volumes.prune(filters={"all": "false"}),
                 )
                 if result:
                     volumes = len(result.get("VolumesDeleted") or [])
@@ -302,7 +377,7 @@ class DockerRunnerBackend:
                     arguments["filters"] = {"until": _duration(request.build_cache_older_than)}
                 if request.keep_build_cache_bytes is not None:
                     arguments["keep_storage"] = request.keep_build_cache_bytes
-                result = attempt("build cache", lambda: self._client.api.prune_builds(**arguments))
+                result = attempt("build cache", lambda: client.api.prune_builds(**arguments))
                 if result:
                     cache_bytes = int(result.get("SpaceReclaimed") or 0)
                     reclaimed += cache_bytes
@@ -316,7 +391,7 @@ class DockerRunnerBackend:
                 errors=tuple(errors),
             )
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     async def ping(self) -> bool:
         """Whether the daemon is reachable — used by ``ghspot doctor``."""
@@ -324,10 +399,10 @@ class DockerRunnerBackend:
         def run() -> bool:
             try:
                 return bool(self._client.ping())
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"the Docker daemon is not reachable: {error}") from error
 
-        return await asyncio.to_thread(run)
+        return await DOCKER.run(run)
 
     def _pull_in_background(self, image: str) -> str:
         """Start pulling ``image`` unless a pull is already running, and say which happened.
@@ -345,7 +420,7 @@ class DockerRunnerBackend:
         def run() -> None:
             try:
                 self._client.images.pull(image)
-            except (APIError, DockerException) as error:
+            except (*_DOCKER_FAILURES, BackendError) as error:
                 pull.error = str(error)
             finally:
                 pull.finished.set()
@@ -367,10 +442,10 @@ class DockerRunnerBackend:
                 action(self._client.containers.get(container_id))
             except NotFound:
                 return
-            except (APIError, DockerException) as error:
+            except _DOCKER_FAILURES as error:
                 raise BackendError(f"could not {verb} {container_id}: {error}") from error
 
-        await asyncio.to_thread(run)
+        await DOCKER.run(run)
 
 
 @dataclass
@@ -379,10 +454,12 @@ class _Pull:
     error: str | None = None
 
 
-def _connect() -> Any:
+def _connect(timeout: int | None = None) -> Any:
     try:
-        return docker.from_env()
-    except DockerException as error:
+        if timeout is None:
+            return docker.from_env()
+        return docker.from_env(timeout=timeout)
+    except _DOCKER_FAILURES as error:
         raise BackendError(
             f"could not reach the Docker daemon: {error}. "
             "Is it running, and is this user in the 'docker' group?"

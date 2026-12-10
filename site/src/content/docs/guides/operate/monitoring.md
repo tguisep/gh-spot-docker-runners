@@ -142,6 +142,10 @@ ghspot-default-7b81   default  idle    9m03s   6m11s        0%  184.2MiB (4%)   
 Sampled from the Engine, one call per running container, so it is **off by default** — every
 other listing reads only the state database and works with Docker down.
 
+Each sample takes Docker one to two seconds. The API reuses a sample for 3 seconds, so
+several dashboards open at once cost Docker one sample per container, not one each. Sampling
+runs on its own threads, so it never delays the daemon's own calls.
+
 A runner with no sample shows `-`, not `0%`: a container that has gone is not using nothing,
 it is not there.
 

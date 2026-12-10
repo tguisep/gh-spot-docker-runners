@@ -5,17 +5,17 @@ forge on every tick, so a lost or rolled-back database costs history and nothing
 next tick adopts the containers back. That is why there is no locking here, and why a write
 failure is never allowed to abort a tick.
 
-The SDK is synchronous, so calls run on a worker thread; the connection is created per
-operation, which is cheap for SQLite and avoids threading a single connection across them.
+The SDK is synchronous, so calls run on a worker thread, on a pool of their own (see
+:mod:`ghspot.infrastructure.workers`). The connection is opened per operation and closed
+after it, which is cheap for SQLite and avoids threading a single connection across them.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +34,7 @@ from ghspot.domain.model.queue import (
 )
 from ghspot.domain.model.runner import Runner, RunnerId, RunnerState
 from ghspot.domain.model.target import OrganizationTarget, RepositoryTarget, parse_target
+from ghspot.infrastructure.workers import SQLITE
 
 SCHEMA_VERSION = 2
 
@@ -103,7 +104,7 @@ class SqliteStore:
     def prepare(self) -> None:
         """Create the database and bring the schema up to date. Safe to call repeatedly."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as connection:
+        with self.session() as connection:
             connection.executescript(_SCHEMA)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._prepared = True
@@ -117,15 +118,25 @@ class SqliteStore:
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        """A connection for one operation: committed or rolled back, then closed.
+
+        ``with connection`` alone ends the transaction but leaves the connection open until
+        the garbage collector finds it, with its file descriptors and WAL handle.
+        """
+        with closing(self.connect()) as connection, connection:
+            yield connection
+
     async def _run(self, work: Any) -> Any:
         if not self._prepared:
-            await asyncio.to_thread(self.prepare)
+            await SQLITE.run(self.prepare)
 
         def call() -> Any:
-            with self.connect() as connection:
+            with self.session() as connection:
                 return work(connection)
 
-        return await asyncio.to_thread(call)
+        return await SQLITE.run(call)
 
 
 class SqliteRunnerRepository(SqliteStore):
@@ -192,11 +203,15 @@ class SqliteRunnerRepository(SqliteStore):
         result: list[Runner] = await self._run(work)
         return result
 
-    async def list_for_pool(self, pool: str) -> Sequence[Runner]:
+    async def list_for_pool(self, pool: str, *, include_terminal: bool = False) -> Sequence[Runner]:
+        terminal = (RunnerState.RETIRED.value, RunnerState.FAILED.value)
+        query = "SELECT * FROM runners WHERE pool = ?"
+        if not include_terminal:
+            query += " AND state NOT IN (?, ?)"
+
         def work(connection: sqlite3.Connection) -> list[Runner]:
-            rows = connection.execute(
-                "SELECT * FROM runners WHERE pool = ? ORDER BY created_at", (pool,)
-            ).fetchall()
+            arguments = (pool,) if include_terminal else (pool, *terminal)
+            rows = connection.execute(f"{query} ORDER BY created_at", arguments).fetchall()
             return [_from_row(row) for row in rows]
 
         result: list[Runner] = await self._run(work)

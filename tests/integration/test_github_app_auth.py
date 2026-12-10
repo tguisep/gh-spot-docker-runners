@@ -17,7 +17,7 @@ import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from ghspot.domain.errors import ForgeAuthError, ForgeError
+from ghspot.domain.errors import ForgeAuthError, ForgeError, ForgeTokenRejectedError
 from ghspot.domain.model.labels import LabelSet
 from ghspot.domain.model.target import RepositoryTarget
 from ghspot.infrastructure.github.auth import (
@@ -298,6 +298,46 @@ async def test_the_client_authenticates_every_request_with_the_app_token(
         assert client.describe_auth().startswith("GitHub App")
 
     assert runners.calls.last.request.headers["Authorization"] == "Bearer ghs_live"
+
+
+@respx.mock
+async def test_a_rejected_installation_token_is_replaced_on_the_next_request(
+    private_key: str,
+) -> None:
+    """A revoked token dies before its expiry. Reusing it would fail every call for an hour."""
+    minted = respx.post(TOKEN_URL).mock(
+        side_effect=[token_response("ghs_revoked"), token_response("ghs_fresh")]
+    )
+    runners = respx.get(f"{BASE}/repos/tguisep/gh-spot-docker-runners/actions/runners").mock(
+        side_effect=[
+            httpx.Response(401, json={"message": "Bad credentials"}),
+            httpx.Response(200, json={"total_count": 0, "runners": []}),
+        ]
+    )
+    provider = GitHubAppTokenProvider(app_id="1", private_key=private_key, installation_id=42)
+
+    async with GitHubClient(auth=provider, backoff_seconds=0) as client:
+        with pytest.raises(ForgeTokenRejectedError):
+            await client.list_runners(REPO)
+        await client.list_runners(REPO)
+
+    assert minted.call_count == 2
+    assert runners.calls.last.request.headers["Authorization"] == "Bearer ghs_fresh"
+
+
+@respx.mock
+async def test_a_late_rejection_of_an_old_token_keeps_the_current_one(
+    private_key: str,
+) -> None:
+    """A 401 for a request sent before the last refresh says nothing about the new token."""
+    minted = respx.post(TOKEN_URL).mock(return_value=token_response("ghs_current"))
+    provider = GitHubAppTokenProvider(app_id="1", private_key=private_key, installation_id=42)
+    await provider.token()
+
+    provider.forget("ghs_previous")
+
+    assert await provider.token() == "ghs_current"
+    assert minted.call_count == 1
 
 
 @respx.mock
