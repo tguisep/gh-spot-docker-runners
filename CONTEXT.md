@@ -1643,3 +1643,13 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-10 — a tick has a deadline per pool, reaps in parallel, and never pulls inline
+
+Nothing bounded how long a tick could take. Three things could stretch one into minutes:
+
+- **Sequential reaping.** Each graceful stop waits up to `stop_timeout` (30 s) for its runner to exit, and the planned terminations and retirements were awaited one after another. They now run together (`_retire_all`, `asyncio.gather` with `return_exceptions=True`). One failure is reported, `[pool] <error>`, and does not stop the others or hide how many did go. Retirements during observation (exited containers, de-registered runners) are still sequential: those containers have usually exited already.
+- **Inline image pulls.** docker-py's `containers.run` pulls a missing image inside the call, so a large registry image held the tick. The backend now calls `containers.create` then `start()`. On `ImageNotFound` it starts the pull on a daemon thread, one per image, and fails that launch with a message saying so. Launches on later ticks succeed once the pull is done. A daemon thread does not hold up the process's exit. A failed pull is reported by the next launch, which starts another.
+- **No backstop.** Every Docker and GitHub call has its own timeout, but they can add up. Each pool's planning and launch phases now run under `asyncio.timeout`: `POOL_DEADLINE` (2 min) plus `stop_timeout`, wired in `composition.py`. A pool that overruns is reported as `gave up after Ns` and skipped, and the next pool goes ahead. Cancelling mid-way leaves nothing the next tick cannot repair, since retirement is idempotent and a half-provisioned runner is reaped as a stale registration. A `TimeoutError` that is not the deadline's own is raised as before.
+
+While a pull runs, each tick with demand still registers and then abandons a JIT runner for each launch it attempts. That is the existing behaviour for a missing image, now limited to the length of the pull. Checking for the image before registering would need a new port method, and was left out.

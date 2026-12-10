@@ -146,12 +146,23 @@ docker build --build-arg DOCKER_GID="$(getent group docker | cut -d: -f3)" -t my
 ### Where the image has to live
 
 The daemon does not build anything. At launch the tag has to resolve on the host — built
-locally, or pullable from a registry that host can reach. If it resolves as neither, the
-runner never starts and the daemon says so:
+locally, or pullable from a registry that host can reach.
+
+A missing image is pulled in the background, so a large pull never holds up a tick. The
+launch that found it missing fails and says so, and launches on later ticks succeed once the
+pull is done:
 
 ```
-the runner image 'mycorp/runner:java21' is not present
+the runner image 'mycorp/runner:java21' is not present; pulling it in the background
 ```
+
+If the pull fails, the next launch reports why and tries again:
+
+```
+the runner image 'mycorp/runner:java21' is not present; the last pull failed (...), pulling it again
+```
+
+Pre-pull the image (`docker pull`) if the first jobs should not wait for it.
 
 A private registry needs `docker login` as the user the daemon runs as, not as you.
 
