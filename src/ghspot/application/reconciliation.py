@@ -9,6 +9,7 @@ at most one tick.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -30,7 +31,7 @@ from ghspot.domain.policy.admission import (
     admit,
 )
 from ghspot.domain.policy.queue import PoolStanding, explain_queue
-from ghspot.domain.policy.scaling import ScalePlan, plan_scaling
+from ghspot.domain.policy.scaling import BOOT_TIMEOUT, ScalePlan, plan_scaling
 from ghspot.domain.ports.backend import ContainerStatus, HostLoad, RunnerBackend
 from ghspot.domain.ports.forge import ForgeClient, ForgeRunner
 from ghspot.domain.ports.repository import QueueSnapshots, RunnerRepository
@@ -224,6 +225,12 @@ class ReconciliationService:
                     ):
                         terminated += 1
 
+                for runner_id in plan.stalled:
+                    stalled = await self._fail_stalled(configuration, pool, runner_id)
+                    if stalled is not None:
+                        terminated += 1
+                        errors.append(f"[{spec.name}] {stalled}")
+
                 for runner_id in plan.retire:
                     if await self._retire_by_id(
                         configuration, pool, runner_id, "idle timeout", force=False
@@ -256,10 +263,9 @@ class ReconciliationService:
             allowed = admission.for_pool(spec.name)
             if allowed == 0:
                 continue
-            try:
-                launched += await self._launch(configuration, allowed)
-            except GhSpotError as error:
-                errors.append(f"[{spec.name}] {error}")
+            started_now, failures = await self._launch(configuration, allowed)
+            launched += started_now
+            errors.extend(f"[{spec.name}] {failure}" for failure in failures)
 
         await self._record_queue(planned, demand_by_repository, admission, load, notes, unreadable)
 
@@ -634,7 +640,7 @@ class ReconciliationService:
             repositories_by_org[org] = await group.forge.list_organization_repositories(org)
         return repositories_by_org[org]
 
-    async def _launch(self, configuration: PoolConfiguration, count: int) -> int:
+    async def _launch(self, configuration: PoolConfiguration, count: int) -> tuple[int, list[str]]:
         """Start ``count`` runners, together rather than one after another.
 
         Each one is a round trip to mint its configuration and another to create its
@@ -642,18 +648,47 @@ class ReconciliationService:
         pool trickling into it — and max_launch_per_tick already bounds how many there can
         be, so there is no separate limit to impose here.
 
-        One failure does not stop the others: a partly-served burst beats an unserved one,
-        and whatever failed is reported and retried next tick.
+        One failure does not stop the others: a partly-served burst beats an unserved one.
+        Returns how many started, and one line per distinct failure for the tick's errors. A
+        pool that cannot launch has to say why: a wrong runner group or a missing permission
+        otherwise looks exactly like a pool with nothing to do.
         """
         if count <= 0:
-            return 0
+            return 0, []
 
         provision = self._group(configuration).provision
         outcomes = await asyncio.gather(
             *(provision(configuration.spec, configuration.template) for _ in range(count)),
             return_exceptions=True,
         )
-        return sum(1 for outcome in outcomes if not isinstance(outcome, BaseException))
+        failures = Counter(
+            str(outcome) or type(outcome).__name__
+            for outcome in outcomes
+            if isinstance(outcome, BaseException)
+        )
+        started = count - sum(failures.values())
+        return started, [
+            f"launch failed{f' ({times}x)' if times > 1 else ''}: {message}"
+            for message, times in failures.items()
+        ]
+
+    async def _fail_stalled(
+        self, configuration: PoolConfiguration, pool: RunnerPool, runner_id: RunnerId
+    ) -> str | None:
+        """Record a runner that never came online as failed, then kill it.
+
+        Failed first, so the event log and ``ghspot stats`` count it as a failure rather
+        than an ordinary retirement. Retiring keeps the container's last log lines, which is
+        where the reason it never connected is written. Returns the line for the tick's
+        errors, or ``None`` if the runner was already gone.
+        """
+        runner = pool.get(runner_id)
+        if runner is None:
+            return None
+        reason = f"not online after {int(BOOT_TIMEOUT.total_seconds())}s of booting"
+        runner.fail(at=self._clock.now(), reason=reason)
+        await self._retire_by_id(configuration, pool, runner_id, reason, force=True)
+        return f"{runner.name} {reason}; its last log lines are kept: ghspot runner logs"
 
     async def _retire_by_id(
         self,

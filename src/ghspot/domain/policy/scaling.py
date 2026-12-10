@@ -15,6 +15,11 @@ from ghspot.domain.model.job import QueuedJob
 from ghspot.domain.model.pool import PoolSpec, ProcessManager, RunnerPool
 from ghspot.domain.model.runner import Runner, RunnerId, RunnerState
 
+#: How long a runner may take from its container starting to connecting to GitHub. Booting
+#: takes seconds; one still not online after this never will be. Its config was rejected,
+#: its network is broken, or its registration was deleted under it.
+BOOT_TIMEOUT = timedelta(minutes=5)
+
 
 @dataclass(frozen=True, slots=True)
 class ScalePlan:
@@ -30,12 +35,16 @@ class ScalePlan:
     terminate: tuple[RunnerId, ...] = ()
     """Runners to kill outright because their job overran ``max_job_duration``."""
 
+    stalled: tuple[RunnerId, ...] = ()
+    """Runners that never came online within ``BOOT_TIMEOUT``. Recorded as failed, then
+    killed: they hold no job, and the queue they seemed to cover is still waiting."""
+
     reasons: tuple[str, ...] = field(default=())
     """Human-readable explanation, surfaced by ``ghspot pool status`` and the logs."""
 
     @property
     def is_noop(self) -> bool:
-        return not (self.launch or self.retire or self.terminate)
+        return not (self.launch or self.retire or self.terminate or self.stalled)
 
 
 def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -> ScalePlan:
@@ -50,6 +59,7 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
     4. Retire runners that have been idle longer than ``idle_timeout``, but never below
        ``min_idle``. Retire idle runners above ``max_runners`` at once, whatever the mode.
     5. Kill runners whose job has overrun ``max_job_duration``.
+    6. Fail runners that have not come online within ``BOOT_TIMEOUT``.
 
     Scale-up and scale-down are computed from the same snapshot but never both act on the same
     runner, so the plan cannot contradict itself.
@@ -60,10 +70,12 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
 
     servable = [job for job in demand if spec.can_serve(job)]
     overrunning = _overrunning(pool, now)
+    stalled = _stalled(pool, now)
 
-    # A runner about to be killed is not capacity, so it is excluded from the count.
-    overrunning_ids = {runner.id for runner in overrunning}
-    available = [runner for runner in pool.available if runner.id not in overrunning_ids]
+    # A runner about to be killed is not capacity, so it is excluded from the count. Without
+    # this, a runner that never boots would cover a queued job forever.
+    going_ids = {runner.id for runner in (*overrunning, *stalled)}
+    available = [runner for runner in pool.available if runner.id not in going_ids]
 
     # 1. cover the queue
     uncovered = max(0, len(servable) - len(available))
@@ -75,7 +87,7 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
     wanted = uncovered + warm_shortfall
 
     # 3. respect the ceilings
-    headroom = max(0, spec.max_runners - (pool.active_count - len(overrunning)))
+    headroom = max(0, spec.max_runners - (pool.active_count - len(going_ids)))
     launch = min(wanted, headroom, spec.max_launch_per_tick)
 
     if uncovered:
@@ -106,7 +118,7 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
     # runner finishes its job and leaves anyway, and no replacement is started while the pool
     # is over its ceiling, so the pool converges without cancelling anybody's work.
     if not servable:
-        over = _above_max_runners(pool, [r.id for r in retire], overrunning_ids, now)
+        over = _above_max_runners(pool, [r.id for r in retire], going_ids, now)
         if over:
             reasons.append(f"{len(over)} idle runner(s) above max_runners={spec.max_runners}")
             retire = [*retire, *over]
@@ -117,11 +129,18 @@ def plan_scaling(pool: RunnerPool, demand: Sequence[QueuedJob], now: datetime) -
             f"{len(overrunning)} runner(s) past max_job_duration={_seconds(spec.max_job_duration)}s"
         )
 
+    # 6. fail the ones that never booted
+    if stalled:
+        reasons.append(
+            f"{len(stalled)} runner(s) not online after {_seconds(BOOT_TIMEOUT)}s of booting"
+        )
+
     return ScalePlan(
         pool=spec.name,
         launch=launch,
         retire=tuple(runner.id for runner in retire),
         terminate=tuple(runner.id for runner in overrunning),
+        stalled=tuple(runner.id for runner in stalled),
         reasons=tuple(reasons),
     )
 
@@ -204,6 +223,15 @@ def _overrunning(pool: RunnerPool, now: datetime) -> list[Runner]:
         runner
         for runner in pool.in_state(RunnerState.BUSY, RunnerState.DRAINING)
         if runner.busy_for(now) > limit
+    ]
+
+
+def _stalled(pool: RunnerPool, now: datetime) -> list[Runner]:
+    limit = BOOT_TIMEOUT.total_seconds()
+    return [
+        runner
+        for runner in pool.in_state(RunnerState.STARTING)
+        if runner.time_in_state(now) > limit
     ]
 
 

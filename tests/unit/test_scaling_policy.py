@@ -194,6 +194,31 @@ def test_a_terminated_runner_frees_its_slot_immediately() -> None:
     assert plan.launch == 1
 
 
+def test_a_runner_that_never_comes_online_stops_covering_the_queue() -> None:
+    """Booting takes seconds. A runner still starting after BOOT_TIMEOUT never connects, and
+    counting it as capacity would leave the job it seemed to cover waiting forever."""
+    pool = make_pool(
+        make_runner("stuck", state=RunnerState.STARTING, since=T0),
+        make_runner("booting", state=RunnerState.STARTING, since=at(minutes=5, seconds=30)),
+        max_runners=2,
+    )
+
+    plan = plan_scaling(pool, [make_job(1), make_job(2)], at(minutes=6))
+
+    assert plan.stalled == ("stuck",)
+    assert plan.launch == 1, "the stuck runner's slot and its job go to a new runner"
+    assert any("booting" in reason for reason in plan.reasons)
+
+
+def test_a_runner_within_its_boot_time_is_left_alone() -> None:
+    pool = make_pool(make_runner("booting", state=RunnerState.STARTING, since=T0))
+
+    plan = plan_scaling(pool, [make_job(1)], at(minutes=4))
+
+    assert plan.stalled == ()
+    assert plan.launch == 0
+
+
 # ---------------------------------------------------------------- plan shape
 
 
