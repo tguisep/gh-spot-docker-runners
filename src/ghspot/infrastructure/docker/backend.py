@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -41,7 +42,7 @@ DOCKER_SOCKET = "/var/run/docker.sock"
 # `DockerException`, but a socket that drops or a call that runs past the client's timeout
 # reaches us as a raw `requests` exception. Those subclass `OSError`, which is how they are
 # caught here without depending on requests directly.
-_DOCKER_FAILURES: tuple[type[Exception], ...] = (APIError, DockerException, OSError)
+_DOCKER_FAILURES = (APIError, DockerException, OSError)
 
 # Pruning images or the build cache on a busy host can take minutes, well past docker-py's
 # 60-second default. It runs on its own client so that long wait never applies to the calls
@@ -53,13 +54,32 @@ class DockerRunnerBackend:
     """A :class:`~ghspot.domain.ports.backend.RunnerBackend` backed by a Docker daemon."""
 
     def __init__(self, client: Any | None = None) -> None:
-        self._client = client or _connect()
+        self._connected: Any | None = client
+        self._connecting = threading.Lock()
         # A client handed in (tests, mostly) is used for pruning too.
         self._prune_client: Any | None = client
         # Disk utilisation is a rate, and /proc gives counters. The previous reading is what
         # turns one into the other, so the backend has to remember it between probes — the
         # only state on this adapter, and losing it costs one tick of one gauge.
         self._io_sample: _IoSample | None = None
+
+    @property
+    def _client(self) -> Any:
+        """The docker-py client, connected on first use and again until that succeeds.
+
+        Not at construction: docker-py asks the Engine for its API version when the client is
+        made, so connecting eagerly made Docker being down at boot fatal. The daemon would
+        exit, systemd would give up after five tries, and the fleet would stay down after
+        Docker came back. Connecting here turns that into a tick that fails and a next tick
+        that tries again. Called from executor threads, hence the lock.
+        """
+        client = self._connected
+        if client is None:
+            with self._connecting:
+                if self._connected is None:
+                    self._connected = _connect()
+                client = self._connected
+        return client
 
     async def create(self, spec: ContainerSpec) -> str:
         def run() -> str:
@@ -126,7 +146,7 @@ class DockerRunnerBackend:
             containers: int | None = None
             try:
                 info = self._client.info()
-            except _DOCKER_FAILURES:
+            except (*_DOCKER_FAILURES, BackendError):
                 info = {}
             if isinstance(info, dict):
                 cores = _positive(info.get("NCPU"))
@@ -198,7 +218,7 @@ class DockerRunnerBackend:
         def sample(container_id: str) -> ContainerUsage | None:
             try:
                 raw = self._client.containers.get(container_id).stats(stream=False)
-            except (NotFound, *_DOCKER_FAILURES):
+            except (NotFound, *_DOCKER_FAILURES, BackendError):
                 return None
             return _usage_from_stats(container_id, raw)
 

@@ -1699,3 +1699,16 @@ The fixes:
 
 - Shutdown stops waiting for a housekeeping run in progress. The prune thread cannot be interrupted, so the process can stay up until Docker answers. The fleet is already retired by then.
 - `ghspot daemon --once` no longer waits for housekeeping to finish.
+
+## 2026-12-09 — the daemon starts without Docker
+
+`DockerRunnerBackend` connected at construction, and docker-py asks the Engine for its API version when a client is made. Docker not ready at boot meant exit 1. With `RestartSec=10s` and `StartLimitBurst=5` per 300 seconds, about 50 seconds without Docker left the unit failed until someone restarted it. `Requires=docker.service` added a second trap: `systemctl stop docker` stopped ghspot, and starting Docker again did not start it.
+
+- The backend connects on first use, and again on each call until Docker answers. A tick while Docker is down fails with `BackendError` and the next one tries again. `host_load` and `usage` still never raise.
+- `ghspot daemon` exits 78 (`EX_CONFIG`) when the configuration does not load or wiring fails. Wiring makes no network call, so anything it raises is configuration. Other failures keep exit 1.
+- The unit sets `RestartPreventExitStatus=78` and uses `Wants=docker.service` instead of `Requires=`. The `.deb` ships `deploy/ghspot.service` and the Ansible role installs the `.deb`, so all three install paths get the change. `packaging/deb/verify.sh` asserts it on the built package. Molecule cannot: it installs the last release.
+
+### Notes for later
+
+- Only `ghspot daemon` exits 78. Every other command still exits 2 on a configuration error.
+- `StartLimitBurst` stays, for crashes that are neither configuration nor Docker.

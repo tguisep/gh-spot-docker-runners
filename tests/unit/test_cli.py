@@ -258,7 +258,7 @@ def test_the_daemon_reports_a_missing_credential_without_a_traceback(
 
     result = runner.invoke(app, ["daemon", "--once", "-c", str(path)])
 
-    assert result.exit_code == 1
+    assert result.exit_code == 78  # EX_CONFIG: systemd does not restart into the same mistake
     assert "Traceback" not in result.output
     assert "token" in result.output
     assert "doctor" in result.output
