@@ -1643,3 +1643,9 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-10 — a rejected App installation token is dropped
+
+`GitHubAppTokenProvider` cached the installation token until five minutes before its expiry. A token can die before that: it is revoked, or the installation is suspended and reinstated. After a 401 the provider kept handing out the same dead token for up to an hour, and every request on that credential failed.
+
+`TokenProvider` gained `forget(token)`. On a 401 that is not a rate limit, the client passes it the token the rejected request carried. The App provider drops its cached token only if it is that one: a 401 from a request sent before the last refresh must not throw away the fresh token. The next request mints a new one. The static provider ignores it, since a personal access token has no replacement to fetch. The failing request is not retried: it fails as before, and the next one uses the new token.
