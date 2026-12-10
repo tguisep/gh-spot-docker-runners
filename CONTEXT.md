@@ -1766,3 +1766,7 @@ The client logs through `get_logger` directly. It is the first adapter to do so,
 
 - Not done: refetching an in-progress run's jobs only when the run's `updated_at` changes. It is unclear whether a job changing state always moves its run's `updated_at`. If it does not, a matrix leg queued inside a running workflow would go unseen, which is worse than the cost.
 - Not done: stretching the poll interval as the budget runs low. The warning says so instead, and the pause bounds the damage.
+
+## 2026-12-10 — container prune leaves runner containers to the reconciler
+
+Housekeeping's container prune had only an `until` filter. An exited runner container older than `containers_older_than` could be pruned before the reconciler retired it, and its output went with it: `ghspot runner logs` then had nothing to show for that runner. The prune now also filters `label!=io.ghspot.managed=true`, the label every runner container carries. The reconciler already removes runner containers itself, so nothing is left behind. The label is restated in `domain/ports/backend.py` as `RUNNER_CONTAINER_LABEL`, because the adapter cannot import the application's bookkeeping. A test checks that the two agree.
