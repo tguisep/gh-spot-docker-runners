@@ -1643,3 +1643,7 @@ version and finding the ceiling doesn't work.
   the port (application layer, correctly forge-agnostic), and `Application.aclose()` needed to
   close every group's client — which the port could not do until closing was part of its
   contract, not just `GitHubClient`'s.
+
+## 2026-12-10 — container prune leaves runner containers to the reconciler
+
+Housekeeping's container prune had only an `until` filter. An exited runner container older than `containers_older_than` could be pruned before the reconciler retired it, and its output went with it: `ghspot runner logs` then had nothing to show for that runner. The prune now also filters `label!=io.ghspot.managed=true`, the label every runner container carries. The reconciler already removes runner containers itself, so nothing is left behind. The label is restated in `domain/ports/backend.py` as `RUNNER_CONTAINER_LABEL`, because the adapter cannot import the application's bookkeeping. A test checks that the two agree.

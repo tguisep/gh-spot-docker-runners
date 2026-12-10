@@ -38,6 +38,8 @@ Three rules keep this from eating something that matters:
 - Runner images carry `io.ghspot.image=runner` and are **never** reclaimed — otherwise the
   daemon would eventually delete the images it starts runners from.
 - Named volumes are left alone; a named volume is something somebody chose to create.
+- Runner containers carry `io.ghspot.managed=true` and are left to the daemon. It keeps a
+  runner's last log lines when it removes the container, and a prune would lose them.
 
 Set any age to `"never"` to disable that sweep, or `enabled = false` for all of it.
 
