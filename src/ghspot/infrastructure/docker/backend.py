@@ -3,6 +3,9 @@
 The Docker SDK is synchronous, so every call is pushed onto a worker thread. The port is
 async because the daemon is, not because Docker is.
 
+A missing image is pulled in the background, never inside the call that found it missing:
+Docker's own ``containers.run`` pulls inline, and a large image would hold the whole tick.
+
 Removal is deliberately ours rather than ``auto_remove``: a container that deletes itself the
 instant it exits takes its exit code with it, and the reconciler needs to see that a runner
 finished before deciding what to do about it.
@@ -12,9 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,15 +51,22 @@ class DockerRunnerBackend:
         # turns one into the other, so the backend has to remember it between probes — the
         # only state on this adapter, and losing it costs one tick of one gauge.
         self._io_sample: _IoSample | None = None
+        # Images being pulled, or whose last pull failed, by reference.
+        self._pulls: dict[str, _Pull] = {}
+        self._pulls_lock = threading.Lock()
 
     async def create(self, spec: ContainerSpec) -> str:
         def run() -> str:
             try:
-                container = self._client.containers.run(**_run_arguments(spec))
+                # Create, then start: what `containers.run` does, minus the inline pull.
+                container = self._client.containers.create(**_run_arguments(spec))
+                container.start()
             except ImageNotFound as error:
+                pulling = self._pull_in_background(spec.image)
                 raise ImageNotFoundError(
-                    f"the runner image {spec.image!r} is not present. "
-                    f"Build it with: {build_command(spec.image.rpartition(':')[2])}"
+                    f"the runner image {spec.image!r} is not present; {pulling}. "
+                    "If it is not in a registry, build it with: "
+                    f"{build_command(spec.image.rpartition(':')[2])}"
                 ) from error
             except (APIError, DockerException) as error:
                 raise BackendError(f"could not start {spec.name!r}: {error}") from error
@@ -318,6 +329,32 @@ class DockerRunnerBackend:
 
         return await asyncio.to_thread(run)
 
+    def _pull_in_background(self, image: str) -> str:
+        """Start pulling ``image`` unless a pull is already running, and say which happened.
+
+        On a daemon thread, so a pull still running does not hold up the process's exit. The
+        launch that found the image missing fails now. One on a later tick finds it present.
+        """
+        with self._pulls_lock:
+            current = self._pulls.get(image)
+            if current is not None and not current.finished.is_set():
+                return "it is still being pulled"
+            failed = current.error if current is not None else None
+            pull = self._pulls[image] = _Pull()
+
+        def run() -> None:
+            try:
+                self._client.images.pull(image)
+            except (APIError, DockerException) as error:
+                pull.error = str(error)
+            finally:
+                pull.finished.set()
+
+        threading.Thread(target=run, name=f"ghspot-pull-{image}", daemon=True).start()
+        if failed is not None:
+            return f"the last pull failed ({failed}), pulling it again"
+        return "pulling it in the background"
+
     async def _act(self, container_id: str, action: Any, verb: str) -> None:
         """Apply an action to a container, treating an absent container as success.
 
@@ -334,6 +371,12 @@ class DockerRunnerBackend:
                 raise BackendError(f"could not {verb} {container_id}: {error}") from error
 
         await asyncio.to_thread(run)
+
+
+@dataclass
+class _Pull:
+    finished: threading.Event = field(default_factory=threading.Event)
+    error: str | None = None
 
 
 def _connect() -> Any:
