@@ -6,8 +6,10 @@ survivable — the reconciler rebuilds from Docker and the forge either way.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -361,7 +363,7 @@ async def test_a_document_from_another_schema_reads_as_no_snapshot(tmp_path: Pat
     store = SqliteQueueSnapshots(path)
     await store.record(make_snapshot())
 
-    with store.connect() as connection:
+    with store.session() as connection:
         connection.execute("UPDATE queue_snapshot SET document = '{\"nope\": 1}' WHERE id = 1")
 
     assert await store.latest() is None
@@ -377,7 +379,7 @@ async def test_a_work_class_this_version_does_not_know_reads_as_a_branch_push(
     store = SqliteQueueSnapshots(path)
     await store.record(make_snapshot())
 
-    with store.connect() as connection:
+    with store.session() as connection:
         connection.execute(
             "UPDATE queue_snapshot SET document = replace(document, "
             '\'"work_class": "default-branch"\', \'"work_class": "hotfix"\')'
@@ -386,3 +388,38 @@ async def test_a_work_class_this_version_does_not_know_reads_as_a_branch_push(
     read = await store.latest()
     assert read is not None
     assert read.entries[0].work_class is WorkClass.BRANCH
+
+
+class _Tracked(sqlite3.Connection):
+    closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+@pytest.mark.anyio
+async def test_every_operation_closes_its_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open connection holds file descriptors until the garbage collector runs."""
+    opened: list[_Tracked] = []
+    connect = sqlite3.connect
+
+    def recording(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, factory=_Tracked, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", recording)
+    repository = SqliteRunnerRepository(tmp_path / "state.db")
+
+    await repository.save(make_runner())
+    await repository.get(RunnerId("r1"))
+    with pytest.raises(sqlite3.IntegrityError):
+        await repository._run(
+            lambda connection: connection.execute("INSERT INTO runners (id) VALUES (NULL)")
+        )
+
+    assert len(opened) == 4  # schema, save, get, the failed insert
+    assert all(connection.closed for connection in opened)
