@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 import respx
+import structlog
 
 from ghspot.domain.errors import (
     ForgeAuthError,
@@ -384,6 +385,90 @@ async def test_a_secondary_rate_limit_carries_the_retry_advice(client: GitHubCli
         await client.list_runners(REPO)
 
     assert caught.value.retry_after_seconds == 60.0
+
+
+def _in(seconds: int) -> str:
+    return str(int(datetime.now(UTC).timestamp()) + seconds)
+
+
+@respx.mock
+async def test_a_spent_budget_holds_every_request_until_the_reset(client: GitHubClient) -> None:
+    """Each request sent anyway is refused, and only pushes GitHub towards a secondary
+    limit. The pools wait for the window either way."""
+    route = respx.get(RUNNERS_URL).mock(
+        return_value=httpx.Response(
+            403,
+            json={"message": "API rate limit exceeded"},
+            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": _in(3600)},
+        )
+    )
+
+    with pytest.raises(ForgeRateLimitedError):
+        await client.list_runners(REPO)
+    with pytest.raises(ForgeRateLimitedError, match="not sent") as caught:
+        await client.list_queued_jobs(REPO)
+
+    assert route.call_count == 1
+    assert caught.value.retry_after_seconds is not None
+    assert 3500 < caught.value.retry_after_seconds <= 3600
+
+
+@respx.mock
+async def test_the_last_request_of_the_window_pauses_the_next(client: GitHubClient) -> None:
+    route = respx.get(RUNNERS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"total_count": 0, "runners": []},
+            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": _in(600)},
+        )
+    )
+
+    await client.list_runners(REPO)
+    with pytest.raises(ForgeRateLimitedError, match="not sent"):
+        await client.list_runners(REPO)
+
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_requests_go_out_again_once_the_wait_is_over(client: GitHubClient) -> None:
+    route = respx.get(RUNNERS_URL).mock(
+        side_effect=[
+            httpx.Response(429, json={"message": "slow down"}, headers={"Retry-After": "0"}),
+            httpx.Response(200, json={"total_count": 0, "runners": []}),
+        ]
+    )
+
+    with pytest.raises(ForgeRateLimitedError):
+        await client.list_runners(REPO)
+
+    assert await client.list_runners(REPO) == []
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_a_low_budget_is_said_once_per_window(client: GitHubClient) -> None:
+    """Early enough to act on: a longer poll interval, or fewer watched repositories."""
+    reset = _in(1800)
+    respx.get(RUNNERS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"total_count": 0, "runners": []},
+            headers={
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "320",
+                "X-RateLimit-Reset": reset,
+            },
+        )
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        await client.list_runners(REPO)
+        await client.list_runners(REPO)
+
+    warnings = [entry for entry in logs if entry["event"] == "github.budget_low"]
+    assert len(warnings) == 1
+    assert warnings[0]["remaining"] == 320
 
 
 @respx.mock

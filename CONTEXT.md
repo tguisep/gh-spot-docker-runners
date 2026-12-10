@@ -1750,3 +1750,19 @@ The fixes:
 
 - No `(pool, state)` index. `runners_by_pool` already serves the query, and pruning bounds what it scans.
 - The `events` table is still never pruned, on purpose: `ghspot stats` reads it.
+
+## 2026-12-09 — a spent GitHub budget pauses the client
+
+Per repository and per tick, the daemon reads two run listings and one jobs listing per queued or in-progress run. Jobs of running workflows change often, so those rarely get a 304. A busy fleet could spend a token's 5,000 requests an hour. Once spent, every request was still sent and refused until the reset, which only invites a secondary limit.
+
+`GitHubClient` now tracks the budget from every answer:
+
+- A rate-limited answer (403 or 401 with `X-RateLimit-Remaining: 0` or `Retry-After`, or 429), or a successful one with `Remaining: 0`, pauses the client. The pause lasts until `Retry-After`, else `X-RateLimit-Reset`, else one minute. During the pause, `_request` and `job_logs` raise `ForgeRateLimitedError` ("not sent") without sending. The pause is per client, so per credential, which matches GitHub's per-token budget.
+- Below 10% of `X-RateLimit-Limit`, it logs `github.budget_low` once per window. The pause logs `github.rate_limited` with its end.
+
+The client logs through `get_logger` directly. It is the first adapter to do so, because the budget belongs to the client and no caller sees every answer.
+
+### Notes for later
+
+- Not done: refetching an in-progress run's jobs only when the run's `updated_at` changes. It is unclear whether a job changing state always moves its run's `updated_at`. If it does not, a matrix leg queued inside a running workflow would go unseen, which is worse than the cost.
+- Not done: stretching the poll interval as the budget runs low. The warning says so instead, and the pause bounds the damage.
