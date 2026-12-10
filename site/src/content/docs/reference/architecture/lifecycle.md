@@ -43,3 +43,11 @@ Two crash shapes are handled differently, because they leave different evidence:
 | `SIGKILL` mid-provision | `REGISTERED` — nothing ran | Indistinguishable from a slow boot, so a 5-minute grace period resolves it |
 
 The second is exactly the runner that gets stuck `Offline` elsewhere.
+
+Two failures outside a crash end in `FAILED` too:
+
+- GitHub refuses the registration, for example a wrong runner group or a missing permission.
+  The record goes from `PENDING` to `FAILED` at once, so it holds no slot, and the tick
+  reports `launch failed`.
+- The container starts, but the runner does not connect within five minutes. See
+  [scaling](../scaling/).

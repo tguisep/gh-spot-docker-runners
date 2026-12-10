@@ -14,9 +14,10 @@ reconciler catch one type and keep going.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -33,6 +34,9 @@ from ghspot.domain.model.labels import LabelSet
 from ghspot.domain.model.target import GitHubTarget, OrganizationTarget, RepositoryTarget
 from ghspot.domain.ports.forge import ForgeRunner, JitRegistration
 from ghspot.infrastructure.github.auth import StaticTokenProvider, TokenProvider
+from ghspot.infrastructure.logging.setup import get_logger
+
+log = get_logger("ghspot.github")
 
 API_VERSION = "2022-11-28"
 DEFAULT_BASE_URL = "https://api.github.com"
@@ -56,6 +60,20 @@ _RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
 #: with more open pull requests than this, *and* queued jobs on the ones past the cut, sees
 #: those classified as ordinary pull requests — which is the safe direction to be wrong in.
 _OPEN_PULLS_PER_POLL = 100
+
+#: Below this share of the hourly budget, the client warns once per window. Left alone, a
+#: busy fleet runs out, and every pool on the credential is blind until the reset.
+_LOW_BUDGET_SHARE = 0.1
+
+#: How long to hold off after a rate-limited answer that says neither when the window resets
+#: nor how long to wait. GitHub's own advice for secondary limits is at least a minute.
+_DEFAULT_PAUSE = timedelta(minutes=1)
+
+#: Responses kept for conditional requests. Each workflow run the daemon reads adds a key,
+#: so an unbounded cache grows with the repository's history. A tick reads a few dozen paths
+#: per repository; this holds every one of them many times over, and evicts the runs that
+#: finished long ago.
+_CACHE_ENTRIES = 1000
 
 
 @dataclass(slots=True)
@@ -98,11 +116,15 @@ class GitHubClient:
         self._base_url = base_url.rstrip("/")
         self._max_attempts = max(1, max_attempts)
         self._backoff_seconds = max(0.0, backoff_seconds)
-        self._cache: dict[str, _CachedResponse] = {}
+        self._cache: OrderedDict[str, _CachedResponse] = OrderedDict()
         # Set once the pull request listing is refused, so a token without
         # `Pull requests: read` costs one 403 rather than one per tick forever.
         self._drafts_unavailable = False
         self._rate_limit_reset: datetime | None = None
+        # Set when GitHub says the budget is spent. Until then, requests fail here without
+        # being sent: each one sent anyway is refused and only pushes a secondary limit.
+        self._paused_until: datetime | None = None
+        self._warned_for_window: datetime | None = None
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=self._base_url,
@@ -381,6 +403,7 @@ class GitHubClient:
         not an error, it is the normal state of a job in progress, so it returns ``None``.
         """
         path = f"/repos/{repository.owner}/{repository.name}/actions/jobs/{job_id}/logs"
+        self._refuse_while_paused("GET", path)
         headers = {"Authorization": f"Bearer {await self._auth.token()}"}
 
         try:
@@ -469,10 +492,12 @@ class GitHubClient:
         params: Mapping[str, str] | None = None,
         json: Mapping[str, Any] | None = None,
     ) -> Any:
+        self._refuse_while_paused(method, path)
         cache_key = f"{method} {path} {sorted((params or {}).items())}"
         headers: dict[str, str] = {"Authorization": f"Bearer {await self._auth.token()}"}
         cached = self._cache.get(cache_key) if method == "GET" else None
         if cached is not None:
+            self._cache.move_to_end(cache_key)
             headers["If-None-Match"] = cached.etag
 
         last_error: Exception | None = None
@@ -502,10 +527,17 @@ class GitHubClient:
             payload = _decode(response)
             etag = response.headers.get("ETag")
             if method == "GET" and etag:
-                self._cache[cache_key] = _CachedResponse(etag=etag, payload=payload)
+                self._remember(cache_key, _CachedResponse(etag=etag, payload=payload))
             return payload
 
         raise last_error or ForgeError(f"{method} {path} failed")
+
+    def _remember(self, cache_key: str, response: _CachedResponse) -> None:
+        """Keep a response for the next conditional request, evicting the least recent."""
+        self._cache[cache_key] = response
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > _CACHE_ENTRIES:
+            self._cache.popitem(last=False)
 
     async def _backoff(self, attempt: int) -> None:
         """Wait before the next attempt, but never after the last one."""
@@ -513,10 +545,78 @@ class GitHubClient:
             return
         await asyncio.sleep(min(self._backoff_seconds * 2.0**attempt, 8.0))
 
+    def _refuse_while_paused(self, method: str, path: str) -> None:
+        """Fail a request without sending it while GitHub's rate limit is spent."""
+        if self._paused_until is None:
+            return
+        now = datetime.now(UTC)
+        if now >= self._paused_until:
+            self._paused_until = None
+            return
+        raise ForgeRateLimitedError(
+            f"{method} {path}: not sent, the GitHub rate limit is spent until "
+            f"{self._paused_until:%H:%M:%S} UTC",
+            retry_after_seconds=(self._paused_until - now).total_seconds(),
+        )
+
     def _note_rate_limit(self, response: httpx.Response) -> None:
+        """Track the budget from every answer, and pause once it is spent."""
         reset = response.headers.get("X-RateLimit-Reset")
         if reset and reset.isdigit():
             self._rate_limit_reset = datetime.fromtimestamp(int(reset), tz=UTC)
+
+        remaining = _header_int(response, "X-RateLimit-Remaining")
+        limit = _header_int(response, "X-RateLimit-Limit")
+        limited = response.status_code == 429 or (
+            response.status_code in {401, 403}
+            and (remaining == 0 or "Retry-After" in response.headers)
+        )
+        if limited:
+            self._pause(response)
+        elif remaining == 0 and response.status_code < 400:
+            # The last request the window allowed. The next one would be refused.
+            self._pause(response)
+        elif remaining is not None and limit and remaining < limit * _LOW_BUDGET_SHARE:
+            self._warn_low(remaining, limit)
+
+    def _pause(self, response: httpx.Response) -> None:
+        now = datetime.now(UTC)
+        retry_after = _header_int(response, "Retry-After")
+        if retry_after is not None:
+            until = now + timedelta(seconds=retry_after)
+        elif self._rate_limit_reset is not None and self._rate_limit_reset > now:
+            until = self._rate_limit_reset
+        else:
+            until = now + _DEFAULT_PAUSE
+        if self._paused_until is None or until > self._paused_until:
+            self._paused_until = until
+            log.warning(
+                "github.rate_limited",
+                api=self._base_url,
+                until=until.isoformat(timespec="seconds"),
+                hint="requests to GitHub are held until then; pools on this credential wait",
+            )
+
+    def _warn_low(self, remaining: int, limit: int) -> None:
+        """Say once per window that the budget is running out, before it does."""
+        if (
+            self._warned_for_window is not None
+            and self._warned_for_window == self._rate_limit_reset
+        ):
+            return
+        self._warned_for_window = self._rate_limit_reset
+        log.warning(
+            "github.budget_low",
+            api=self._base_url,
+            remaining=remaining,
+            limit=limit,
+            resets_at=(
+                self._rate_limit_reset.isoformat(timespec="seconds")
+                if self._rate_limit_reset
+                else None
+            ),
+            hint="a longer poll_interval or fewer watched repositories spends less",
+        )
 
     def _translate(self, response: httpx.Response, method: str, path: str) -> ForgeError:
         status = response.status_code
@@ -565,6 +665,11 @@ def _last_lines(text: str, tail: int) -> str:
     if tail > 0 and len(lines) > tail:
         lines = lines[-tail:]
     return "\n".join(lines)
+
+
+def _header_int(response: httpx.Response, name: str) -> int | None:
+    value = response.headers.get(name, "")
+    return int(value) if value.isdigit() else None
 
 
 def _decode(response: httpx.Response) -> Any:

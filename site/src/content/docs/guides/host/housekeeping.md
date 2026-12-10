@@ -38,8 +38,19 @@ Three rules keep this from eating something that matters:
 - Runner images carry `io.ghspot.image=runner` and are **never** reclaimed — otherwise the
   daemon would eventually delete the images it starts runners from.
 - Named volumes are left alone; a named volume is something somebody chose to create.
+- Runner containers carry `io.ghspot.managed=true` and are left to the daemon. It keeps a
+  runner's last log lines when it removes the container, and a prune would lose them.
 
 Set any age to `"never"` to disable that sweep, or `enabled = false` for all of it.
+
+Housekeeping runs in the background, so a long prune does not delay the next tick. Each prune
+call may take up to 15 minutes. A sweep that fails is logged as `housekeeping.error`. A run
+that fails as a whole is logged as `housekeeping.failed` and tried again at the next interval.
+
+Each run also forgets old runner records in the daemon's own database. It keeps the 500 most
+recent retired or failed runners, and their kept logs, for `ghspot runner list --all` and the
+dashboard. `housekeeping.done` reports how many it removed as `records`. This part runs even
+when every Docker sweep is set to `"never"`. Only `enabled = false` turns it off.
 
 ## What housekeeping does not guarantee
 

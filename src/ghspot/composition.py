@@ -7,12 +7,18 @@ lets the whole reconciliation loop run against fakes in the test suite.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from ghspot.application.commands.housekeeping import ReclaimHostSpace, parse_size
 from ghspot.application.commands.provision import ProvisionRunner
 from ghspot.application.commands.retire import RetireRunner
-from ghspot.application.reconciliation import CredentialGroup, ReconciliationService
+from ghspot.application.dto import TickReport
+from ghspot.application.reconciliation import (
+    CredentialGroup,
+    ReconciliationService,
+)
 from ghspot.domain.model.runner import Runner
 from ghspot.domain.model.target import GitHubTarget
 from ghspot.domain.ports.backend import PruneRequest
@@ -36,7 +42,14 @@ from ghspot.infrastructure.system import SystemClock, UuidGenerator
 
 @dataclass(slots=True)
 class Application:
-    """Everything wired together, ready to use."""
+    """Everything wired together, ready to use.
+
+    Also the one place the fleet is changed from. A tick, a retirement asked for by the API or
+    the CLI, a reload and the shutdown all go through here and take turns: each of them reads
+    the fleet, decides, and writes it back, and two of them interleaved act on a picture the
+    other has already changed. Two ticks at once both see the same headroom and both launch
+    into it; one tick's stray sweep deletes the registration the other has just made.
+    """
 
     settings: Settings
     credentials: dict[str, CredentialGroup]
@@ -52,6 +65,28 @@ class Application:
     reconciler: ReconciliationService
     housekeeping: ReclaimHostSpace
     clock: SystemClock
+    _turn: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _stopping: bool = field(default=False, repr=False)
+
+    async def tick(self) -> TickReport:
+        """One reconciliation pass, never alongside another or alongside a retirement.
+
+        Once the fleet is being taken down it refuses, rather than starting runners the
+        shutdown has already stopped looking for.
+        """
+        async with self._turn:
+            if self._stopping:
+                return TickReport(
+                    started_at=self.clock.now(),
+                    errors=["the daemon is stopping: no tick runs while it retires the fleet"],
+                )
+            return await self.reconciler.tick()
+
+    async def reload(self, fresh: Settings) -> None:
+        """Swap in a freshly read configuration, between ticks rather than during one."""
+        async with self._turn:
+            self.reconciler.replace_pools(fresh.pools, fresh.capacity)
+            self.settings = fresh
 
     async def aclose(self) -> None:
         for group in self.credentials.values():
@@ -76,8 +111,52 @@ class Application:
         """The forge client the given pool's credential resolves to."""
         return self.credentials[self._credential_name_for(pool_name)].forge
 
-    async def retire(self, runner: Runner, reason: str, *, force: bool = False) -> None:
-        """Retire a runner through its own pool's credential."""
+    async def retire(self, runner: Runner, reason: str, *, force: bool = False) -> Runner:
+        """Retire a runner through its own pool's credential, between ticks.
+
+        The record is read again once it is this call's turn: a tick that ran in the meantime
+        may have retired the runner already, and saving the copy the caller read earlier would
+        put back a state the fleet has moved past. Returns the runner as it now stands.
+        """
+        async with self._turn:
+            current = await self.runners.get(runner.id) or runner
+            if not current.is_terminal:
+                await self._retire_now(current, reason, force=force)
+            return current
+
+    async def retire_many(
+        self, runners: Sequence[Runner], reason: str, *, force: bool = False
+    ) -> list[BaseException]:
+        """Retire several runners concurrently, in one turn. Returns what failed.
+
+        One turn for all of them rather than one each: each container is given its stop
+        timeout, and queued behind one another they would take that long once per runner.
+        """
+        async with self._turn:
+            return await self._retire_concurrently(runners, reason, force=force)
+
+    async def retire_fleet(self, reason: str) -> tuple[int, list[BaseException]]:
+        """Take every runner down and refuse any tick after it. Returns how many, and what
+        failed.
+
+        The refusal is part of the same turn on purpose. A tick asked for through the API while
+        the daemon shuts down would otherwise start runners nothing is left to retire.
+        """
+        async with self._turn:
+            self._stopping = True
+            runners = [r for r in await self.runners.list_active() if not r.is_terminal]
+            return len(runners), await self._retire_concurrently(runners, reason, force=False)
+
+    async def _retire_concurrently(
+        self, runners: Sequence[Runner], reason: str, *, force: bool
+    ) -> list[BaseException]:
+        results = await asyncio.gather(
+            *(self._retire_now(runner, reason, force=force) for runner in runners),
+            return_exceptions=True,
+        )
+        return [result for result in results if isinstance(result, BaseException)]
+
+    async def _retire_now(self, runner: Runner, reason: str, *, force: bool) -> None:
         group = self.credentials[self._credential_name_for(runner.pool)]
         await group.retire(runner, reason, force=force)
 
@@ -181,6 +260,7 @@ def build(settings: Settings, *, backend: DockerRunnerBackend | None = None) -> 
     housekeeping = ReclaimHostSpace(
         backend=container_backend,
         clock=clock,
+        runners=runners,
         every=keep.every,
         enabled=keep.enabled,
         request=PruneRequest(

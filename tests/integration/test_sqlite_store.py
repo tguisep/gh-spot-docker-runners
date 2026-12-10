@@ -6,8 +6,10 @@ survivable — the reconciler rebuilds from Docker and the forge either way.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -142,8 +144,24 @@ async def test_pruning_keeps_recent_history_and_never_touches_live_runners(
     removed = await repository.prune(keep_last=3)
 
     assert removed == 7
-    assert len(await repository.list_for_pool("default")) == 4  # 3 kept + the live one
+    assert len(await repository.list_for_pool("default", include_terminal=True)) == 4
     assert await repository.get(RunnerId("live")) is not None
+
+
+async def test_a_pool_lists_its_live_runners_unless_asked_for_history(
+    repository: SqliteRunnerRepository,
+) -> None:
+    """Every tick reads this for every pool. Filtering history out in SQL keeps that read
+    the size of the fleet, not the size of everything the pool ever ran."""
+    await repository.save(make_runner("gone", state=RunnerState.RETIRED))
+    await repository.save(make_runner("broken", state=RunnerState.FAILED))
+    await repository.save(make_runner("live", state=RunnerState.IDLE))
+
+    live = await repository.list_for_pool("default")
+    everything = await repository.list_for_pool("default", include_terminal=True)
+
+    assert [str(r.id) for r in live] == ["live"]
+    assert {str(r.id) for r in everything} == {"gone", "broken", "live"}
 
 
 async def test_the_database_is_created_on_first_use(tmp_path: Path) -> None:
@@ -345,7 +363,7 @@ async def test_a_document_from_another_schema_reads_as_no_snapshot(tmp_path: Pat
     store = SqliteQueueSnapshots(path)
     await store.record(make_snapshot())
 
-    with store.connect() as connection:
+    with store.session() as connection:
         connection.execute("UPDATE queue_snapshot SET document = '{\"nope\": 1}' WHERE id = 1")
 
     assert await store.latest() is None
@@ -361,7 +379,7 @@ async def test_a_work_class_this_version_does_not_know_reads_as_a_branch_push(
     store = SqliteQueueSnapshots(path)
     await store.record(make_snapshot())
 
-    with store.connect() as connection:
+    with store.session() as connection:
         connection.execute(
             "UPDATE queue_snapshot SET document = replace(document, "
             '\'"work_class": "default-branch"\', \'"work_class": "hotfix"\')'
@@ -370,3 +388,38 @@ async def test_a_work_class_this_version_does_not_know_reads_as_a_branch_push(
     read = await store.latest()
     assert read is not None
     assert read.entries[0].work_class is WorkClass.BRANCH
+
+
+class _Tracked(sqlite3.Connection):
+    closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+
+@pytest.mark.anyio
+async def test_every_operation_closes_its_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open connection holds file descriptors until the garbage collector runs."""
+    opened: list[_Tracked] = []
+    connect = sqlite3.connect
+
+    def recording(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, factory=_Tracked, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", recording)
+    repository = SqliteRunnerRepository(tmp_path / "state.db")
+
+    await repository.save(make_runner())
+    await repository.get(RunnerId("r1"))
+    with pytest.raises(sqlite3.IntegrityError):
+        await repository._run(
+            lambda connection: connection.execute("INSERT INTO runners (id) VALUES (NULL)")
+        )
+
+    assert len(opened) == 4  # schema, save, get, the failed insert
+    assert all(connection.closed for connection in opened)
