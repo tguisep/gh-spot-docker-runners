@@ -235,7 +235,7 @@ async def test_reloading_applies_the_new_pools_without_touching_runners(tmp_path
     # Directly, not through run(): a loop that finishes retires the fleet, which is the very
     # thing reload exists to avoid and would hide what this asserts.
     daemon.request_reload()
-    daemon._reload()
+    await daemon._reload()
 
     assert daemon.reloads == 1
     assert [pool.spec.name for pool in daemon._application.settings.pools] == ["rebuilt"]
@@ -251,7 +251,7 @@ async def test_a_configuration_that_no_longer_parses_is_refused_not_fatal(
     daemon = build_daemon(StubReconciler(), source=config)
 
     daemon.request_reload()
-    daemon._reload()
+    await daemon._reload()
 
     assert daemon.reloads == 0
     assert daemon._application.settings.pools == ()

@@ -69,7 +69,7 @@ class Daemon:
 
         while not self._stopping.is_set():
             if self._reloading.is_set():
-                self._reload()
+                await self._reload()
 
             await self._tick_once()
             self.ticks += 1
@@ -83,7 +83,7 @@ class Daemon:
 
     async def _tick_once(self) -> None:
         try:
-            report = await self._application.reconciler.tick()
+            report = await self._application.tick()
         except Exception as error:
             # A tick that raises must not end the daemon: the next one re-observes reality
             # from scratch and will usually succeed. Nothing is remembered in between.
@@ -149,7 +149,7 @@ class Daemon:
             for waiter in waiters:
                 waiter.cancel()
 
-    def _reload(self) -> None:
+    async def _reload(self) -> None:
         """Re-read the configuration and apply what can be applied without a restart.
 
         Pools, labels and ceilings — the things an operator changes — are swapped into the
@@ -167,7 +167,7 @@ class Daemon:
         try:
             fresh = load_settings(source) if source is not None else None
             if fresh is not None:
-                self._application.reconciler.replace_pools(fresh.pools, fresh.capacity)
+                await self._application.reload(fresh)
         except (GhSpotError, OSError) as error:
             log.error("reload.rejected", error=str(error), source=str(source))
             return
@@ -175,7 +175,6 @@ class Daemon:
         if fresh is None:
             return
 
-        self._application.settings = fresh
         self._interval = fresh.daemon.poll_interval.total_seconds()
         self.reloads += 1
         log.info("reload.applied", pools=[pool.spec.name for pool in fresh.pools])
@@ -190,16 +189,9 @@ class Daemon:
         Concurrent, because each container is given its stop timeout to exit and doing that in
         sequence would blow through systemd's `TimeoutStopSec` on any real fleet.
         """
-        runners = [r for r in await self._application.runners.list_active() if not r.is_terminal]
-        if not runners:
-            return
-
-        log.info("daemon.retiring", count=len(runners))
-        results = await asyncio.gather(
-            *(self._application.retire(runner, reason="daemon stopping") for runner in runners),
-            return_exceptions=True,
-        )
-        failed = [r for r in results if isinstance(r, BaseException)]
+        count, failed = await self._application.retire_fleet(reason="daemon stopping")
+        if count:
+            log.info("daemon.retired", count=count)
         if failed:
             # Said out loud rather than raised: the daemon is on its way out, and a container
             # that would not go is something to find in the journal, not a non-zero exit.
