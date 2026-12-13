@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.11.1](https://github.com/tguisep/gh-spot-docker-runners/compare/v0.11.0...v0.11.1) (2026-12-10)
+
+
+### Fixes
+
+* **api:** run /reconcile and runner stops through Application ([dd1970e](https://github.com/tguisep/gh-spot-docker-runners/commit/dd1970e98ab8f4aed8070e4257d0358e785c95dc))
+* **cli:** exit 78 when the daemon's configuration is wrong ([64efd19](https://github.com/tguisep/gh-spot-docker-runners/commit/64efd19a98e94c129994a9d87f97b8757de5df38))
+* **cli:** retire every runner in one turn ([b78eb59](https://github.com/tguisep/gh-spot-docker-runners/commit/b78eb5931a004d71dfdc6fa1af8e2925968ef5bc))
+* **core:** bound the ETag cache and prune old runner records ([dde01fc](https://github.com/tguisep/gh-spot-docker-runners/commit/dde01fcced921e99c6440eb4003621afe67a3732))
+* **core:** close each SQLite connection after its operation ([0f50e01](https://github.com/tguisep/gh-spot-docker-runners/commit/0f50e01148f50b870d5330fb3fc0128d1fa5866d))
+* **core:** close each SQLite connection after its operation ([02f5ec2](https://github.com/tguisep/gh-spot-docker-runners/commit/02f5ec2ca35a3f818780c30610a3b59638a4e31d))
+* **core:** give each pool a deadline and never pull inside a tick ([15ca829](https://github.com/tguisep/gh-spot-docker-runners/commit/15ca829b96c4a09c9a413746dc00e4e72ebf5194))
+* **core:** keep reconciling a pool past a finishing or surplus runner ([fef7191](https://github.com/tguisep/gh-spot-docker-runners/commit/fef7191450d6de5ff00cb74fc16a222bf0b2868a))
+* **core:** keep the daemon up when housekeeping or the API fails ([43fe71c](https://github.com/tguisep/gh-spot-docker-runners/commit/43fe71c80a53d8b24b11b2bd16118cda6a2c7a24))
+* **core:** keep the daemon up when housekeeping or the API fails ([8420a5c](https://github.com/tguisep/gh-spot-docker-runners/commit/8420a5cfa8e280438b74d3524b975e2720e609d5))
+* **core:** prune old runner records from housekeeping ([9dfacd7](https://github.com/tguisep/gh-spot-docker-runners/commit/9dfacd7d706cb8307e7e4522630bcafb436a3208))
+* **core:** reap runners together and give each pool a deadline ([ea8d410](https://github.com/tguisep/gh-spot-docker-runners/commit/ea8d41041313cf463044c788383a12098ffeb561))
+* **core:** report failed launches and replace runners that never boot ([82ae628](https://github.com/tguisep/gh-spot-docker-runners/commit/82ae628fad4263f9b1993c23f859d42bf2dca08c))
+* **core:** report failed launches and replace runners that never boot ([bf38680](https://github.com/tguisep/gh-spot-docker-runners/commit/bf38680639c27d37033fe3143749565cf45b709a))
+* **core:** run one change to the fleet at a time ([27f48d9](https://github.com/tguisep/gh-spot-docker-runners/commit/27f48d9e39e2a0c839a49c003bda0db2e4be0aaf))
+* **core:** serialize ticks, retirements and reloads in Application ([9d85773](https://github.com/tguisep/gh-spot-docker-runners/commit/9d857734f97b655c46f423029a490e9c53f6a773))
+* **core:** start without Docker, and stop retrying on config errors ([6570f3b](https://github.com/tguisep/gh-spot-docker-runners/commit/6570f3b6a0d818c6ff8cff3fa589efcc35d4c1d7))
+* **core:** stop observations from aborting a pool's tick ([3161eb7](https://github.com/tguisep/gh-spot-docker-runners/commit/3161eb73c058d2884dcc8513d8ade099a16dce95))
+* **core:** stop pools on one repository deleting each other's runners ([c5dbe53](https://github.com/tguisep/gh-spot-docker-runners/commit/c5dbe53b58bc55c9312ad72d87b526ca2a849bde))
+* **core:** sweep stray registrations across every pool on the host ([297066a](https://github.com/tguisep/gh-spot-docker-runners/commit/297066ae4d94ee9d32785b19b4f8ae8c1c16f3d5))
+* **deploy:** want Docker instead of requiring it ([d90e64b](https://github.com/tguisep/gh-spot-docker-runners/commit/d90e64b69b6ebbb0c6492ff64b510121ad038b24))
+* **docker:** connect to Docker on first use ([9134b20](https://github.com/tguisep/gh-spot-docker-runners/commit/9134b20f535fb078cd344b9d96edc4f30a5b3213))
+* **docker:** keep housekeeping from pruning runner containers ([c1de7de](https://github.com/tguisep/gh-spot-docker-runners/commit/c1de7de1c219a401df21cb525e3f393dec327d7b))
+* **docker:** keep housekeeping from pruning runner containers ([9ef6465](https://github.com/tguisep/gh-spot-docker-runners/commit/9ef6465c895e3e37b2b7f6abf6cad4bbbda03f6e))
+* **docker:** pull a missing image in the background ([3a742e4](https://github.com/tguisep/gh-spot-docker-runners/commit/3a742e41bf75c4438ea5abb5d4ff93f59c7406ff))
+* **docker:** raise BackendError when the Docker socket drops ([7118056](https://github.com/tguisep/gh-spot-docker-runners/commit/71180569998bb5936dfd920d274d13f0e8a801b3))
+* **docker:** skip containers removed while listing them ([d063252](https://github.com/tguisep/gh-spot-docker-runners/commit/d063252145923615365fce658138f0271b54803b))
+* **docker:** skip containers removed while listing them ([0a4b593](https://github.com/tguisep/gh-spot-docker-runners/commit/0a4b593462a2864b7358a3222d53a138c59dad60))
+* **github:** bound the ETag cache to the most recent responses ([eed6eac](https://github.com/tguisep/gh-spot-docker-runners/commit/eed6eac398a9f517221582d024a64dba3fd932f9))
+* **github:** drop an App installation token GitHub rejected ([433ff70](https://github.com/tguisep/gh-spot-docker-runners/commit/433ff70c99fbf0b272877bcf8039155bdeade39d))
+* **github:** drop an App installation token GitHub rejected ([6e4980e](https://github.com/tguisep/gh-spot-docker-runners/commit/6e4980eb5e8b40d190e9af6e9cbdc4633d7c80e4))
+
+
+### Performance
+
+* **core:** give Docker, usage sampling and SQLite their own threads ([dbc218d](https://github.com/tguisep/gh-spot-docker-runners/commit/dbc218d90537d7c4b2c7224ccb3506b62fbff51f))
+* **core:** give Docker, usage sampling and SQLite their own threads ([4952416](https://github.com/tguisep/gh-spot-docker-runners/commit/495241643218d7ee1a5e58acfcb3342f95397c8e))
+* **github:** hold requests while the rate limit is spent ([68a2b37](https://github.com/tguisep/gh-spot-docker-runners/commit/68a2b3784586649fff857b65b9233137eb42a61c))
+* **github:** hold requests while the rate limit is spent ([a61dc7e](https://github.com/tguisep/gh-spot-docker-runners/commit/a61dc7ec9ccdf32f0b007f1c41ff8bc121c347f9))
+
+
+### Documentation
+
+* describe the pool deadline and background pulls ([d8548c9](https://github.com/tguisep/gh-spot-docker-runners/commit/d8548c98ee1cbbd0aecc4c42747e57bff02320ad))
+* describe what housekeeping keeps of the state database ([1234fe3](https://github.com/tguisep/gh-spot-docker-runners/commit/1234fe3da771c2e78986aac0388b7d6c6444608f))
+* explain exit 78 and running while Docker is down ([fcf4733](https://github.com/tguisep/gh-spot-docker-runners/commit/fcf4733c6709dd16618584ef2f62f396381885e1))
+* explain the boot timeout and refused registrations ([fbdbb89](https://github.com/tguisep/gh-spot-docker-runners/commit/fbdbb89d7ff3b2b9014ff360af436ce6729cb6b4))
+* explain the rate-limit warning and pause ([12fde8a](https://github.com/tguisep/gh-spot-docker-runners/commit/12fde8ac698314d21c9bd294d8a327cc61a68a5f))
+* explain usage sampling and its thread pool ([5449cbb](https://github.com/tguisep/gh-spot-docker-runners/commit/5449cbb0c8bc8d6fc5c80a3824e5e64a2fcbd8da))
+* explain what lowering max_runners on reload does ([fbc6581](https://github.com/tguisep/gh-spot-docker-runners/commit/fbc658129b42837dee84929efcbc46fb16c20bf8))
+* note that housekeeping spares runner containers ([cb736f3](https://github.com/tguisep/gh-spot-docker-runners/commit/cb736f3cc02cb4751214f58114ee9fed38bb0437))
+* note that the stray sweep covers every pool on the host ([b532810](https://github.com/tguisep/gh-spot-docker-runners/commit/b5328106433ee8400b298eea8bde0d7a8199814c))
+* record why container listing ignores removed containers ([db3c0b9](https://github.com/tguisep/gh-spot-docker-runners/commit/db3c0b978f6f935a122d085cc7dc7e2546daf904))
+* record why SQLite connections are closed ([23cb3be](https://github.com/tguisep/gh-spot-docker-runners/commit/23cb3be89606a79e7104ad7ad43cbaaac685dd34))
+* say a rejected App token is replaced ([f082824](https://github.com/tguisep/gh-spot-docker-runners/commit/f0828244d263814370633f2fd3519027e7735ecd))
+* say how housekeeping and the API fail without the daemon ([5be957a](https://github.com/tguisep/gh-spot-docker-runners/commit/5be957a169f62d3c60a2d0fa4501372a1bd39e1f))
+* say that /reconcile waits for a tick in progress ([c5c6693](https://github.com/tguisep/gh-spot-docker-runners/commit/c5c6693b06c86af9dc33256dd99c6a11ac95d1ad))
+* tell a missing local image from a missing registry image ([8376252](https://github.com/tguisep/gh-spot-docker-runners/commit/83762529bccf152c8460786ce7e2afac510bd422))
+* tell a missing local image from a missing registry image ([9b6f3be](https://github.com/tguisep/gh-spot-docker-runners/commit/9b6f3be651ba65bd0d2f8564c2aa6aeeb482134e))
+
+
+### Build and CI
+
+* **deploy:** check the unit's Docker dependency on the built package ([0aea7f2](https://github.com/tguisep/gh-spot-docker-runners/commit/0aea7f21e8fa178f24f2526a0a002dc9ab82330d))
+* **deps:** Bump the actions group across 1 directory with 4 updates ([0710ba6](https://github.com/tguisep/gh-spot-docker-runners/commit/0710ba6cfda081d9d8cc98fa58c00cc02af821dd))
+* **deps:** Bump the actions group across 1 directory with 4 updates ([69b93b0](https://github.com/tguisep/gh-spot-docker-runners/commit/69b93b0b98ff710e6917209e029edd9fa941d512))
+
 ## [0.11.0](https://github.com/tguisep/gh-spot-docker-runners/compare/v0.10.0...v0.11.0) (2026-09-26)
 
 
