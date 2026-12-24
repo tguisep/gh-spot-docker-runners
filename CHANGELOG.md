@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.2](https://github.com/tguisep/gh-spot-docker-runners/compare/v0.11.1...v0.11.2) (2026-12-24)
+
+
+### Build and CI
+
+* **deps:** Bump http-cache-semantics from 4.2.0 to 4.3.0 in /site ([0968445](https://github.com/tguisep/gh-spot-docker-runners/commit/0968445001a2cf206ff2aa811c3d908737591cd3))
+* **deps:** Bump http-cache-semantics from 4.2.0 to 4.3.0 in /site ([fec86b4](https://github.com/tguisep/gh-spot-docker-runners/commit/fec86b440c71dd7bd1a85293ab47eb0e737ab93d))
+
 ## [0.11.1](https://github.com/tguisep/gh-spot-docker-runners/compare/v0.11.0...v0.11.1) (2026-12-10)
 
 
